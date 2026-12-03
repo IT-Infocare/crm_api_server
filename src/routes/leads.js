@@ -4,7 +4,29 @@ const store = require('../models/mockStore');
 const { supabase } = require('../config/db');
 const { updateRow, sendUpdateFailure } = require('../utils/dbUpdate');
 const mailer = require('../utils/mailer');
+const { validateLeadSchedule } = require('../utils/validators');
+const attachmentRoutes = require('./attachments');
 const { resolveBranchId, normalizeLeadSource, normalizeLeadStage, normalizeActivityType } = require('../utils/normalize');
+
+const { sameBranch } = require('../utils/branchScope');
+const isBranchSales = (req) => req.user && req.user.role === 'branch_sales';
+
+// branch_sales only see/modify their own branch: list is forced to it, writes are pinned to it.
+router.use((req, res, next) => {
+  if (!isBranchSales(req)) return next();
+  if (!req.user.branch) return res.status(403).json({ success: false, message: 'No branch assigned to your account' });
+  if (req.method === 'GET' && req.path === '/') req.query.branch = req.user.branch;
+  const writesLead = (req.method === 'POST' && req.path === '/') || (req.method === 'PUT' && /^\/[^/]+$/.test(req.path));
+  if (writesLead && req.body && typeof req.body === 'object') { req.body.branch = req.user.branch; delete req.body.branch_id; }
+  next();
+});
+// Any /:id route: hide leads from other branches (404) for branch_sales.
+router.param('id', async (req, res, next, id) => {
+  if (!isBranchSales(req) || !supabase || !/^[0-9a-f-]{36}$/i.test(id)) return next();
+  const { data } = await supabase.from('leads').select('branch').eq('id', id).maybeSingle();
+  if (data && !sameBranch(data.branch, req.user.branch)) return res.status(404).json({ success: false, message: 'Lead not found' });
+  next();
+});
 
 // GET /api/leads - List leads with search, filter, pagination
 router.get('/', async (req, res) => {
@@ -151,6 +173,7 @@ const LEAD_COLUMNS = new Set([
   'duplicate_of', 'first_response_at', 'latitude', 'longitude', 'created_at', 'customer_id', 'contact_name',
   'company_name', 'phone', 'email', 'whatsapp_number', 'location', 'campaign', 'captured_by', 'owner_name',
   'branch', 'estimated_value', 'stage', 'ai_next_step', 'ai_draft_reply', 'is_duplicate', 'industry_id',
+  'next_follow_up_at', 'next_follow_up_type',
 ]);
 
 function deriveStatusFromStage(stage) {
@@ -175,7 +198,9 @@ function deriveStatusFromStage(stage) {
 
 // POST /api/leads - Create new lead
 router.post('/', async (req, res) => {
-  const payload = req.body;
+  const payload = req.body || {};
+  const schedule = validateLeadSchedule(payload);
+  if (schedule.error) return res.status(400).json({ success: false, message: schedule.error });
 
   // Auto-create customer in customers table if create_customer flag is true or customer_id missing
   let customerId = payload.customer_id;
@@ -257,6 +282,7 @@ router.post('/', async (req, res) => {
     source_detail: payload.source_detail || (payload.source && normalizeLeadSource(payload.source) !== payload.source ? payload.source : ''),
     campaign: payload.campaign || '',
     captured_by: payload.captured_by || '',
+    created_by: isUUID(req.user.id) ? req.user.id : undefined, // from token, never the client
     owner_name: payload.owner_name || '',
     branch: payload.branch || 'Dubai',
     estimated_value: parseFloat(payload.estimated_value) || 0,
@@ -269,8 +295,10 @@ router.post('/', async (req, res) => {
     ai_next_step: payload.ai_next_step || '',
     ai_draft_reply: payload.ai_draft_reply || '',
     is_duplicate: payload.is_duplicate === true,
-    created_at: payload.created_at || new Date().toISOString(),
+    created_at: schedule.values.created_at || new Date().toISOString(),
   };
+  if (schedule.values.next_follow_up_at) newLead.next_follow_up_at = schedule.values.next_follow_up_at;
+  if (schedule.values.next_follow_up_type) newLead.next_follow_up_type = schedule.values.next_follow_up_type;
 
   if (isUUID(customerId)) newLead.customer_id = customerId;
   if (isUUID(payload.owner_id)) newLead.owner_id = payload.owner_id;
@@ -396,7 +424,11 @@ router.post('/', async (req, res) => {
 // PUT /api/leads/:id - Update lead details
 router.put('/:id', async (req, res) => {
   const { id } = req.params;
-  const payload = req.body;
+  const payload = req.body || {};
+  const schedule = validateLeadSchedule(payload);
+  if (schedule.error) return res.status(400).json({ success: false, message: schedule.error });
+  Object.assign(payload, schedule.values);
+  if (payload.created_at == null || payload.created_at === '') delete payload.created_at;
 
   if (payload.stage) payload.stage = normalizeLeadStage(payload.stage);
   if (payload.source) payload.source = normalizeLeadSource(payload.source);
@@ -424,7 +456,7 @@ router.put('/:id', async (req, res) => {
     // Only send real columns; clients include extras like assigned_ago.
     const update = {};
     for (const [k, v] of Object.entries(payload)) {
-      if (LEAD_COLUMNS.has(k) && k !== 'id' && k !== 'created_at') update[k] = v;
+      if (LEAD_COLUMNS.has(k) && k !== 'id') update[k] = v;
     }
     // product_interest is a text[] column; accept a string ("a, b" or "[a, b]") or an array.
     if ('product_interest' in update) {
@@ -451,6 +483,8 @@ router.put('/:id', async (req, res) => {
   store.leads[index] = { ...store.leads[index], ...payload };
   return res.json({ success: true, message: 'Lead updated successfully', data: store.leads[index] });
 });
+
+router.use('/:id/attachments', attachmentRoutes('lead'));
 
 // POST /api/leads/:id/send-email - send an email to the lead/customer on behalf of the current user
 router.post('/:id/send-email', async (req, res) => {
@@ -750,6 +784,22 @@ router.delete('/:id/activities/:activityId', async (req, res) => {
 // DELETE /api/leads/:id - Delete lead
 router.delete('/:id', async (req, res) => {
   const { id } = req.params;
+  // Admin: any lead. Everyone else: only leads they created, matched by user id (never by name).
+  if (req.user.role !== 'admin') {
+    let ownerId = null;
+    if (supabase) {
+      const { data } = await supabase.from('leads').select('*').eq('id', id).maybeSingle();
+      if (!data) return res.status(404).json({ success: false, message: 'Lead not found' });
+      ownerId = data.created_by || data.captured_by_user_id || null;
+    } else {
+      const l = store.leads.find((x) => x.id === id);
+      if (!l) return res.status(404).json({ success: false, message: 'Lead not found' });
+      ownerId = l.created_by || l.captured_by_user_id || null;
+    }
+    if (!ownerId || String(ownerId) !== req.user.id) {
+      return res.status(403).json({ success: false, message: 'You can only delete leads you created' });
+    }
+  }
   if (supabase) {
     // Clear child rows that would block the delete (ignore tables/columns that don't exist).
     for (const table of ['activities', 'tasks']) {

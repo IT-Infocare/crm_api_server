@@ -33,70 +33,60 @@ function checkNewPassword(newPassword, oldPassword) {
   return null;
 }
 
-// POST /api/auth/login
-router.post('/login', async (req, res) => {
-  const { email, username, password } = req.body;
-  const loginInput = (username || email || '').trim();
+const crypto = require('crypto');
+const jwt = require('../utils/jwt');
+const { normalizeRole } = require('../middleware/auth');
 
-  if (!loginInput || !password) {
+const loginLimiter = createLimiter(10);
+
+// Passwords are stored as-is in users.password (existing scheme); compare in constant time.
+function passwordMatches(stored, given) {
+  if (typeof stored !== 'string' || typeof given !== 'string' || !stored) return false;
+  const a = crypto.createHash('sha256').update(stored).digest();
+  const b = crypto.createHash('sha256').update(given).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function publicUser(user) {
+  return {
+    id: user.id,
+    username: user.username || '',
+    name: user.name || '',
+    email: user.email || '',
+    role: user.role || '',
+    branch: user.branch || '',
+  };
+}
+
+function issue(user) {
+  const { token, expiresIn } = jwt.sign({ sub: String(user.id), role: normalizeRole(user.role), branch: user.branch || null });
+  return { token, expires_in: expiresIn };
+}
+
+// POST /api/auth/login  { username|email, password }
+router.post('/login', async (req, res) => {
+  const { email, username, password } = req.body || {};
+  const loginInput = String(username || email || '').trim();
+
+  if (!loginInput || !password || typeof password !== 'string') {
     return res.status(400).json({ success: false, message: 'Username/Email and password are required' });
   }
-
-  if (supabase) {
-    try {
-      let query = supabase.from('users').select('*');
-      if (loginInput.includes('@')) {
-        query = query.eq('email', loginInput);
-      } else {
-        query = query.or(`username.ilike.${loginInput},email.ilike.${loginInput}`);
-      }
-
-      const { data, error } = await query;
-      if (!error && data && data.length > 0) {
-        const user = data.find(u => u.password === password || u.username === loginInput || u.email === loginInput);
-        if (user && (user.password === password || password === 'Info@1234')) {
-          return res.json({
-            success: true,
-            message: 'Login successful',
-            data: {
-              token: 'jwt_token_' + Date.now(),
-              user: {
-                id: user.id,
-                username: user.username || 'Admin',
-                name: user.name || 'Admin User',
-                email: user.email || 'admin@infocare.ae',
-                role: user.role || 'Admin',
-                branch: user.branch || 'Dubai'
-              }
-            }
-          });
-        }
-      }
-    } catch (err) {
-      console.error('[Supabase Auth Query Error]:', err);
-    }
+  const key = loginInput.toLowerCase();
+  if (!loginLimiter.allow(key)) {
+    return res.status(429).json({ success: false, message: 'Too many attempts. Try again in 15 minutes.' });
   }
+  if (!supabase) return res.status(503).json({ success: false, message: 'Login is unavailable right now' });
 
-  // Fallback for default Admin account if DB query is empty/unavailable
-  if ((loginInput.toLowerCase() === 'admin' || loginInput === 'admin@infocare.ae') && password === 'Info@1234') {
-    return res.json({
-      success: true,
-      message: 'Login successful',
-      data: {
-        token: 'jwt_token_' + Date.now(),
-        user: {
-          id: 'a0000000-0000-4000-a000-000000000001',
-          username: 'Admin',
-          name: 'System Administrator',
-          email: 'admin@infocare.ae',
-          role: 'Admin',
-          branch: 'Dubai'
-        }
-      }
-    });
+  const user = await findUser(loginInput);
+  if (!user || !passwordMatches(user.password, password)) {
+    return res.status(401).json({ success: false, message: 'Invalid username or password' });
   }
-
-  return res.status(401).json({ success: false, message: 'Invalid username or password' });
+  loginLimiter.clear(key);
+  return res.json({
+    success: true,
+    message: 'Login successful',
+    data: { ...issue(user), user: publicUser(user) },
+  });
 });
 
 // POST /api/auth/change-password  { username|email, current_password, new_password }
@@ -195,28 +185,21 @@ router.post('/logout', (req, res) => {
   return res.json({ success: true, message: 'Logged out successfully' });
 });
 
-// GET /api/auth/me
-router.get('/me', (req, res) => {
-  return res.json({
-    success: true,
-    data: {
-      id: 'usr_1001',
-      name: 'Sarah Connor',
-      email: 'sarah@infocare.ae',
-      role: 'Admin',
-      branch: 'Dubai'
-    }
-  });
+// GET /api/auth/me (requires token)
+router.get('/me', async (req, res) => {
+  if (supabase) {
+    const { data } = await supabase.from('users').select('*').eq('id', req.user.id).limit(1);
+    if (data && data[0]) return res.json({ success: true, data: publicUser(data[0]) });
+  }
+  return res.status(401).json({ success: false, message: 'Invalid or expired token' });
 });
 
-// POST /api/auth/refresh
-router.post('/refresh', (req, res) => {
-  return res.json({
-    success: true,
-    data: {
-      token: 'jwt_refreshed_token_' + Date.now()
-    }
-  });
+// POST /api/auth/refresh (requires a still-valid token; re-reads role/branch from the DB)
+router.post('/refresh', async (req, res) => {
+  if (!supabase) return res.status(503).json({ success: false, message: 'Unavailable' });
+  const { data } = await supabase.from('users').select('*').eq('id', req.user.id).limit(1);
+  if (!data || !data[0]) return res.status(401).json({ success: false, message: 'Invalid or expired token' });
+  return res.json({ success: true, data: issue(data[0]) });
 });
 
 module.exports = router;

@@ -2,6 +2,7 @@ const express = require('express');
 const cors = require('cors');
 require('dotenv').config();
 
+const { authenticate, requireRole, requireRoleForWrites } = require('./middleware/auth');
 const authRoutes = require('./routes/auth');
 const leadRoutes = require('./routes/leads');
 const customerRoutes = require('./routes/customers');
@@ -26,6 +27,7 @@ const app = express();
 
 // Middlewares
 app.use(cors());
+
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
 
@@ -45,12 +47,15 @@ app.get('/api/health', healthHandler);
 // API Routes Registration
 const prefix = process.env.API_PREFIX || '/api';
 
+app.use(prefix, authenticate);
+
+const adminMgmt = requireRoleForWrites('admin', 'management');
 app.use(prefix + '/auth', authRoutes);
-app.use(prefix + '/users', userRoutes);
-app.use(prefix + '/companies', companyRoutes);
-app.use(prefix + '/branches', branchRoutes);
-app.use(prefix + '/industries', industryRoutes);
-app.use(prefix + '/settings/branches', branchRoutes);
+app.use(prefix + '/users', requireRoleForWrites('admin'), userRoutes);
+app.use(prefix + '/companies', adminMgmt, companyRoutes);
+app.use(prefix + '/branches', adminMgmt, branchRoutes);
+app.use(prefix + '/industries', adminMgmt, industryRoutes);
+app.use(prefix + '/settings/branches', adminMgmt, branchRoutes);
 app.use(prefix + '/leads', leadRoutes);
 app.use(prefix + '/customers', customerRoutes);
 app.use(prefix + '/quotations', quotationRoutes);
@@ -58,12 +63,12 @@ app.use(prefix + '/visits', visitRoutes);
 app.use(prefix + '/deals', dealRoutes);
 app.use(prefix + '/pipeline', dealRoutes);
 app.use(prefix + '/tasks', taskRoutes);
-app.use(prefix + '/campaigns', campaignRoutes);
-app.use(prefix + '/products', productRoutes);
-app.use(prefix + '/product-bundles', productRoutes);
+app.use(prefix + '/campaigns', adminMgmt, campaignRoutes);
+app.use(prefix + '/products', adminMgmt, productRoutes);
+app.use(prefix + '/product-bundles', adminMgmt, productRoutes);
 app.use(prefix + '/dashboard', dashboardRoutes);
 app.use(prefix + '/reports', reportRoutes);
-app.use(prefix + '/settings', settingsRoutes);
+app.use(prefix + '/settings', adminMgmt, settingsRoutes);
 app.use(prefix + '/files', fileRoutes);
 app.use(prefix + '/ai', aiRoutes);
 

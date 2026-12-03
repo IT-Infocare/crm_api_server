@@ -63,6 +63,7 @@ async function branchIdsFor(branchParam) {
 
 // GET /api/quotations - List quotations (optionally ?branch=A,B&status=&search=)
 router.get('/', async (req, res) => {
+  if (req.user && req.user.role === 'branch_sales' && req.user.branch) req.query.branch = req.user.branch;
   const { search, status, branch } = req.query;
   if (supabase) {
     try {
@@ -194,6 +195,8 @@ router.put('/:id', async (req, res) => {
   return res.json({ success: true, message: 'Quotation updated successfully', data: store.quotations[index] });
 });
 
+router.use('/:id/attachments', require('./attachments')('quotation'));
+
 // DELETE /api/quotations/:id - Delete quotation
 router.delete('/:id', async (req, res) => {
   const { id } = req.params;
@@ -225,7 +228,7 @@ router.post('/:id/submit-approval', async (req, res) => {
 });
 
 // POST /api/quotations/:id/approve
-router.post('/:id/approve', async (req, res) => {
+router.post('/:id/approve', require('../middleware/auth').requireRole('admin', 'management'), async (req, res) => {
   const { id } = req.params;
   if (supabase) {
     const result = await updateRow(supabase, 'quotations', id, { status: 'approved' });

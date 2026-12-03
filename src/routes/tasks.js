@@ -4,9 +4,11 @@ const store = require('../models/mockStore');
 const { supabase } = require('../config/db');
 const { updateRow, sendUpdateFailure } = require('../utils/dbUpdate');
 const { isUUID, resolveBranchId } = require('../utils/normalize');
+const { parseTimestamp } = require('../utils/validators');
 
 // GET /api/tasks - List tasks
 router.get('/', async (req, res) => {
+  if (req.user && req.user.role === 'branch_sales' && req.user.branch) req.query.branch = req.user.branch;
   const { status, priority, lead_id, branch } = req.query;
 
   if (supabase) {
@@ -103,20 +105,59 @@ router.post('/', async (req, res) => {
   return res.status(201).json({ success: true, message: 'Task created successfully', data: newTask });
 });
 
+// Map client task fields to tasks table columns. Returns { error } or { update }.
+function buildTaskUpdate(payload) {
+  const update = {};
+  if (payload.title !== undefined) {
+    const t = String(payload.title || '').trim();
+    if (!t || t.length > 300) return { error: 'title must be 1-300 characters' };
+    update.title = t;
+  }
+  const due = payload.due_at !== undefined ? payload.due_at : payload.due_date !== undefined ? payload.due_date : payload.scheduled_at;
+  if (due !== undefined) {
+    const iso = parseTimestamp(due);
+    if (!iso) return { error: 'due_at must be a valid ISO-8601 date-time' };
+    update.due_at = iso;
+  }
+  if (payload.status !== undefined || payload.is_completed !== undefined) {
+    const st = String(payload.status || '').toLowerCase();
+    if (payload.status !== undefined && !['open', 'pending', 'done', 'completed', 'cancelled'].includes(st)) {
+      return { error: "status must be one of open, pending, done, completed, cancelled" };
+    }
+    const done = ['done', 'completed'].includes(st) || payload.is_completed === true;
+    update.status = done ? 'done' : st === 'cancelled' ? 'cancelled' : 'open';
+    update.completed_at = done ? new Date().toISOString() : null;
+  }
+  if (payload.assignee_id !== undefined) {
+    if (!isUUID(payload.assignee_id)) return { error: 'assignee_id must be a UUID' };
+    update.assignee_id = payload.assignee_id;
+  }
+  if (payload.lead_id !== undefined) {
+    if (payload.lead_id !== null && !isUUID(payload.lead_id)) return { error: 'lead_id must be a UUID or null' };
+    update.lead_id = payload.lead_id;
+  }
+  update.updated_at = new Date().toISOString();
+  return { update };
+}
+
 // PUT /api/tasks/:id - Update task
 router.put('/:id', async (req, res) => {
   const { id } = req.params;
-  const payload = req.body;
+  const payload = req.body || {};
 
   if (supabase) {
-    const result = await updateRow(supabase, 'tasks', id, payload);
+    if (!isUUID(id)) return res.status(404).json({ success: false, message: 'Task not found' });
+    const built = buildTaskUpdate(payload);
+    if (built.error) return res.status(400).json({ success: false, message: built.error });
+    const result = await updateRow(supabase, 'tasks', id, built.update);
     if (result.data) return res.json({ success: true, message: 'Task updated successfully', data: result.data });
     return sendUpdateFailure(res, 'Task', result);
   }
 
   const index = store.tasks.findIndex(t => t.id === id);
   if (index === -1) return res.status(404).json({ success: false, message: 'Task not found' });
-  store.tasks[index] = { ...store.tasks[index], ...payload };
+  const { id: _ignore, ...rest } = payload;
+  store.tasks[index] = { ...store.tasks[index], ...rest };
   return res.json({ success: true, message: 'Task updated successfully', data: store.tasks[index] });
 });
 
@@ -143,9 +184,14 @@ router.delete('/:id', async (req, res) => {
   const { id } = req.params;
 
   if (supabase) {
-    try {
-      await supabase.from('tasks').delete().eq('id', id);
-    } catch (e) {}
+    if (!isUUID(id)) return res.status(404).json({ success: false, message: 'Task not found' });
+    const { data, error } = await supabase.from('tasks').delete().eq('id', id).select('id');
+    if (error) {
+      console.error('[Task Delete Error]:', error.code, error.message);
+      return res.status(500).json({ success: false, message: 'Failed to delete task' });
+    }
+    if (!data || data.length === 0) return res.status(404).json({ success: false, message: 'Task not found' });
+    return res.json({ success: true, message: 'Task deleted successfully' });
   }
 
   const index = store.tasks.findIndex(t => t.id === id);

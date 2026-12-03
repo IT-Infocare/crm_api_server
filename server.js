@@ -1,3 +1,10 @@
+require('dotenv').config();
+try {
+  require('./src/utils/jwt').getSecret();
+} catch (e) {
+  console.error('[FATAL] ' + e.message);
+  process.exit(1);
+}
 const app = require('./src/app');
 
 const PORT = process.env.PORT || 3000;

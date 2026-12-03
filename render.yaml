@@ -12,9 +12,13 @@ services:
       - key: API_PREFIX
         value: /api
       - key: SUPABASE_URL
-        value: https://hqijrtdyvtaclifrbuuc.supabase.co
+        sync: false
       - key: SUPABASE_KEY
-        value: sb_publishable_PLLzTvDBomit6CvtkO-EiA_KQZxKtD4
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ATTACHMENTS_BUCKET
+        value: attachments
       - key: ENABLE_MOCK_FALLBACK
         value: "true"
       - key: RESET_SECRET

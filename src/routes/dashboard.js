@@ -415,18 +415,67 @@ router.get('/leads-by-source', async (req, res) => {
   return res.json({ success: true, data: sourcesMap });
 });
 
-// GET /api/dashboard/follow-ups
+// GET /api/dashboard/follow-ups?tz_offset_minutes=240&limit=100
+// Buckets open tasks (tasks.due_at) and lead follow-ups (leads.next_follow_up_at)
+// into overdue / today / upcoming, based on the caller's day (default UTC+4).
 router.get('/follow-ups', async (req, res) => {
+  let tz = parseInt(req.query.tz_offset_minutes, 10);
+  if (isNaN(tz) || tz < -840 || tz > 840) tz = 240;
+  let limit = parseInt(req.query.limit, 10);
+  if (isNaN(limit) || limit < 1) limit = 100;
+  limit = Math.min(limit, 500);
+
+  const now = new Date();
+  const local = new Date(now.getTime() + tz * 60000);
+  const startOfDay = new Date(Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate()) - tz * 60000);
+  const endOfDay = new Date(startOfDay.getTime() + 86400000);
+
+  const items = [];
+  const taskItem = (t) => ({
+    kind: 'task', id: t.id, title: t.title, due_at: t.due_at || t.due_date || t.scheduled_at,
+    type: t.task_type ? String(t.task_type).toLowerCase() : null, status: t.status,
+    lead_id: t.lead_id || null, assignee_id: t.assignee_id || t.assigned_user_id || null,
+  });
+  const leadItem = (l) => ({
+    kind: 'lead', id: l.id, title: l.title || l.contact_name || l.company_name,
+    due_at: l.next_follow_up_at, type: l.next_follow_up_type || null, status: l.status,
+    lead_id: l.id, contact_name: l.contact_name || null, company_name: l.company_name || null,
+  });
+
   if (supabase) {
     try {
-      const { data, error } = await supabase.from('tasks').select('*').neq('status', 'completed');
-      if (!error && data && data.length > 0) {
-        return res.json({ success: true, data });
-      }
-    } catch (e) {}
+      const { data: tasks, error: tErr } = await supabase.from('tasks').select('*')
+        .eq('status', 'open').order('due_at', { ascending: true }).limit(limit);
+      if (tErr) console.warn('[Follow-ups Tasks Warning]:', tErr.message);
+      (tasks || []).forEach((t) => items.push(taskItem(t)));
+      const { data: leads, error: lErr } = await supabase.from('leads').select('*')
+        .not('next_follow_up_at', 'is', null).not('status', 'in', '(converted,disqualified)')
+        .order('next_follow_up_at', { ascending: true }).limit(limit);
+      if (lErr) console.warn('[Follow-ups Leads Warning]:', lErr.message);
+      (leads || []).forEach((l) => items.push(leadItem(l)));
+    } catch (e) {
+      console.warn('[Follow-ups Warning]:', e.message);
+    }
+  } else {
+    (store.tasks || []).filter(t => ['pending', 'open'].includes(String(t.status).toLowerCase())).forEach((t) => items.push(taskItem(t)));
+    (store.leads || []).filter(l => l.next_follow_up_at).forEach((l) => items.push(leadItem(l)));
   }
-  const pendingTasks = (store.tasks || []).filter(t => t.status === 'pending');
-  return res.json({ success: true, data: pendingTasks });
+
+  const out = { overdue: [], today: [], upcoming: [] };
+  for (const it of items) {
+    const d = new Date(it.due_at);
+    if (isNaN(d.getTime())) continue;
+    if (d < startOfDay) out.overdue.push(it);
+    else if (d < endOfDay) out.today.push(it);
+    else out.upcoming.push(it);
+  }
+  for (const k of Object.keys(out)) out[k].sort((a, b) => new Date(a.due_at) - new Date(b.due_at));
+
+  return res.json({
+    success: true,
+    data: out,
+    counts: { overdue: out.overdue.length, today: out.today.length, upcoming: out.upcoming.length },
+  });
 });
 
 // GET /api/dashboard/briefing
