@@ -21,6 +21,7 @@ const userRoutes = require('./routes/users');
 const branchRoutes = require('./routes/branches');
 const companyRoutes = require('./routes/companies');
 const industryRoutes = require('./routes/industries');
+const designationRoutes = require('./routes/designations');
 const aiRoutes = require('./routes/ai');
 
 const app = express();
@@ -55,6 +56,7 @@ app.use(prefix + '/users', requireRoleForWrites('admin'), userRoutes);
 app.use(prefix + '/companies', adminMgmt, companyRoutes);
 app.use(prefix + '/branches', adminMgmt, branchRoutes);
 app.use(prefix + '/industries', adminMgmt, industryRoutes);
+app.use(prefix + '/designations', designationRoutes);
 app.use(prefix + '/settings/branches', adminMgmt, branchRoutes);
 app.use(prefix + '/leads', leadRoutes);
 app.use(prefix + '/customers', customerRoutes);

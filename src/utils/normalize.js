@@ -70,14 +70,15 @@ async function branchNameFor(supabase, branchId) {
 
 const toCode = (v) => String(v || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
 
-const LEAD_SOURCES = ['direct_visit', 'event', 'walk_in', 'referral', 'phone', 'email', 'website',
+const LEAD_SOURCES = ['direct_visit', 'event', 'walk_in', 'referral', 'bni_reference', 'phone', 'email', 'website',
   'whatsapp', 'facebook', 'instagram', 'linkedin', 'other'];
 
-/** Maps "Direct visit", "WhatsApp", "Facebook"... to the lead_source enum. */
+/** Maps "Direct visit", "WhatsApp", "Facebook", "BNI Reference"... to the lead_source enum. */
 function normalizeLeadSource(source) {
   const code = toCode(source);
   if (!code) return 'website';
   if (LEAD_SOURCES.includes(code)) return code;
+  if (code.includes('bni')) return 'bni_reference';
   if (code.includes('visit') || code === 'field') return 'direct_visit';
   if (code.includes('walk')) return 'walk_in';
   if (code.includes('call')) return 'phone';

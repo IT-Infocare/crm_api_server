@@ -167,10 +167,13 @@ router.get('/:id', async (req, res) => {
 const { randomUUID } = require('crypto');
 const isUUID = (str) => typeof str === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str);
 
+const cleanOptionalText = (v) => (v == null || String(v).trim() === '' ? null : String(v).trim());
+
 const LEAD_COLUMNS = new Set([
   'id', 'branch_id', 'contact_id', 'company_id', 'campaign_id', 'title', 'requirement', 'product_interest',
   'source', 'source_detail', 'external_ref', 'status', 'owner_id', 'ai_summary', 'ai_category', 'ai_urgency',
   'duplicate_of', 'first_response_at', 'latitude', 'longitude', 'created_at', 'customer_id', 'contact_name',
+  'designation', 'contact_name_2', 'contact_number_2', 'designation_2',
   'company_name', 'phone', 'email', 'whatsapp_number', 'location', 'campaign', 'captured_by', 'owner_name',
   'branch', 'estimated_value', 'stage', 'ai_next_step', 'ai_draft_reply', 'is_duplicate', 'industry_id',
   'next_follow_up_at', 'next_follow_up_type',
@@ -213,6 +216,10 @@ router.post('/', async (req, res) => {
       email: payload.email || '',
       phone: payload.phone || '',
       whatsapp_number: payload.whatsapp_number || payload.phone || '',
+      designation: cleanOptionalText(payload.designation) || '',
+      contact_name_2: cleanOptionalText(payload.contact_name_2) || '',
+      contact_number_2: cleanOptionalText(payload.contact_number_2) || '',
+      designation_2: cleanOptionalText(payload.designation_2) || '',
       branch: payload.branch || 'Dubai',
       ...(isUUID(payload.industry_id) ? { industry_id: payload.industry_id } : {}),
       created_at: new Date().toISOString()
@@ -269,6 +276,10 @@ router.post('/', async (req, res) => {
     id: leadId,
     title: leadTitle,
     contact_name: payload.contact_name || payload.name || '',
+    designation: cleanOptionalText(payload.designation),
+    contact_name_2: cleanOptionalText(payload.contact_name_2),
+    contact_number_2: cleanOptionalText(payload.contact_number_2),
+    designation_2: cleanOptionalText(payload.designation_2),
     company_name: payload.company_name || '',
     phone: payload.phone || '',
     email: payload.email || '',
@@ -282,6 +293,7 @@ router.post('/', async (req, res) => {
     source_detail: payload.source_detail || (payload.source && normalizeLeadSource(payload.source) !== payload.source ? payload.source : ''),
     campaign: payload.campaign || '',
     captured_by: payload.captured_by || '',
+    captured_by_user_id: req.user && req.user.id ? String(req.user.id) : undefined,
     created_by: isUUID(req.user.id) ? req.user.id : undefined, // from token, never the client
     owner_name: payload.owner_name || '',
     branch: payload.branch || 'Dubai',
@@ -458,6 +470,9 @@ router.put('/:id', async (req, res) => {
     for (const [k, v] of Object.entries(payload)) {
       if (LEAD_COLUMNS.has(k) && k !== 'id') update[k] = v;
     }
+    for (const field of ['designation', 'contact_name_2', 'contact_number_2', 'designation_2']) {
+      if (field in update) update[field] = cleanOptionalText(update[field]);
+    }
     // product_interest is a text[] column; accept a string ("a, b" or "[a, b]") or an array.
     if ('product_interest' in update) {
       const pi = update.product_interest;
@@ -561,6 +576,10 @@ router.post('/:id/convert', (req, res) => {
     company_name: lead.company_name,
     email: lead.email,
     phone: lead.phone,
+    designation: lead.designation || '',
+    contact_name_2: lead.contact_name_2 || '',
+    contact_number_2: lead.contact_number_2 || '',
+    designation_2: lead.designation_2 || '',
     branch: lead.branch,
     created_at: new Date().toISOString()
   };
