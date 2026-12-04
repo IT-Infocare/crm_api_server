@@ -20,7 +20,7 @@ services:
       - key: ATTACHMENTS_BUCKET
         value: attachments
       - key: ENABLE_MOCK_FALLBACK
-        value: "true"
+        value: "false"
       - key: RESET_SECRET
         generateValue: true
       - key: SMTP_HOST
