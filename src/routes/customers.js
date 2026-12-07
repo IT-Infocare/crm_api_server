@@ -1,34 +1,77 @@
 const express = require('express');
 const router = express.Router();
+const { randomUUID } = require('crypto');
 const store = require('../models/mockStore');
 const { supabase } = require('../config/db');
-const { updateRow, sendUpdateFailure } = require('../utils/dbUpdate');
+const { updateRow, insertRows, sendUpdateFailure } = require('../utils/dbUpdate');
+const { isUUID, sanitizePostgrestValue, isMockFallbackEnabled } = require('../utils/normalize');
+const { sameBranch, branchFilterValues } = require('../utils/branchScope');
+
+const isBranchSales = (req) => req.user && req.user.role === 'branch_sales';
+
+// Enforce branch scoping for branch_sales.
+router.use((req, res, next) => {
+  if (!isBranchSales(req)) return next();
+  if (!req.user.branch) return res.status(403).json({ success: false, message: 'No branch assigned to your account' });
+  if (req.method === 'GET' && req.path === '/') req.query.branch = req.user.branch;
+  const writesCustomer = (req.method === 'POST' && req.path === '/') || (req.method === 'PUT' && /^\/[^/]+$/.test(req.path));
+  if (writesCustomer && req.body && typeof req.body === 'object') {
+    req.body.branch = req.user.branch;
+  }
+  next();
+});
+
+router.param('id', async (req, res, next, id) => {
+  if (!isBranchSales(req) || !supabase || !isUUID(id)) return next();
+  const { data } = await supabase.from('customers').select('branch').eq('id', id).maybeSingle();
+  if (data && data.branch && !sameBranch(data.branch, req.user.branch)) {
+    return res.status(404).json({ success: false, message: 'Customer not found' });
+  }
+  next();
+});
 
 // GET /api/customers - List customers
 router.get('/', async (req, res) => {
-  const { search, branch } = req.query;
+  const { search, branch, page, limit } = req.query;
 
   if (supabase) {
     try {
-      let query = supabase.from('customers').select('*');
-      if (search) query = query.or(`name.ilike.%${search}%,company_name.ilike.%${search}%`);
-      if (branch && branch !== 'All') query = query.eq('branch', branch);
+      let query = supabase.from('customers').select('*').order('created_at', { ascending: false });
+      if (search) {
+        const safeQ = sanitizePostgrestValue(search);
+        if (safeQ) query = query.or(`name.ilike.%${safeQ}%,company_name.ilike.%${safeQ}%,phone.ilike.%${safeQ}%,email.ilike.%${safeQ}%`);
+      }
+      const branchFilters = branchFilterValues(branch);
+      if (branchFilters) {
+        if (branchFilters.length > 1) query = query.in('branch', branchFilters);
+        else query = query.eq('branch', branchFilters[0]);
+      }
+      if (page || limit) {
+        const pageNum = Math.max(1, parseInt(page, 10) || 1);
+        const limitNum = Math.min(500, Math.max(1, parseInt(limit, 10) || 50));
+        query = query.range((pageNum - 1) * limitNum, pageNum * limitNum - 1);
+      }
       const { data, error } = await query;
-      if (!error && data) {
-        return res.json({ success: true, data });
+      if (!error) return res.json({ success: true, data: data || [] });
+      console.error('Supabase customer query error:', error.message);
+      if (!isMockFallbackEnabled()) {
+        return res.status(500).json({ success: false, message: 'Failed to load customers' });
       }
     } catch (e) {
       console.error('Supabase customer query error:', e);
+      if (!isMockFallbackEnabled()) {
+        return res.status(500).json({ success: false, message: 'Failed to load customers' });
+      }
     }
   }
 
-  var list = [...store.customers];
+  let list = [...store.customers];
   if (search) {
     const q = search.toLowerCase();
-    list = list.filter(c => c.name.toLowerCase().includes(q) || (c.company_name && c.company_name.toLowerCase().includes(q)));
+    list = list.filter((c) => (c.name || '').toLowerCase().includes(q) || (c.company_name && c.company_name.toLowerCase().includes(q)));
   }
   if (branch && branch !== 'All') {
-    list = list.filter(c => c.branch === branch);
+    list = list.filter((c) => sameBranch(c.branch, branch));
   }
   return res.json({ success: true, data: list });
 });
@@ -37,20 +80,25 @@ router.get('/', async (req, res) => {
 router.get('/:id', async (req, res) => {
   const { id } = req.params;
   if (supabase) {
-    const { data, error } = await supabase.from('customers').select('*').eq('id', id).single();
-    if (!error && data) return res.json({ success: true, data });
+    if (!isUUID(id)) return res.status(404).json({ success: false, message: 'Customer not found' });
+    const { data, error } = await supabase.from('customers').select('*').eq('id', id).maybeSingle();
+    if (error) {
+      console.error('[Supabase Customer Detail Error]:', error.message);
+      if (!isMockFallbackEnabled()) return res.status(500).json({ success: false, message: 'Failed to load customer' });
+    } else if (data) {
+      return res.json({ success: true, data });
+    } else if (!isMockFallbackEnabled()) {
+      return res.status(404).json({ success: false, message: 'Customer not found' });
+    }
   }
-  const cust = store.customers.find(c => c.id === id);
+  const cust = store.customers.find((c) => c.id === id);
   if (!cust) return res.status(404).json({ success: false, message: 'Customer not found' });
   return res.json({ success: true, data: cust });
 });
 
-const { randomUUID } = require('crypto');
-const isUUID = (str) => typeof str === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str);
-
 // POST /api/customers - Create customer
 router.post('/', async (req, res) => {
-  const payload = req.body;
+  const payload = req.body || {};
   const custId = isUUID(payload.id) ? payload.id : randomUUID();
 
   const newCustomer = {
@@ -76,28 +124,14 @@ router.post('/', async (req, res) => {
   };
 
   if (supabase) {
-    let sanitized = { ...newCustomer };
-    let { data, error } = await supabase.from('customers').insert([sanitized]).select().single();
-
-    let maxRetries = 10;
-    while (error && maxRetries > 0) {
-      maxRetries--;
-      console.warn('[Supabase Customer Insert Notice]:', error.code, error.message);
-      if (error.code === 'PGRST204') {
-        const match = /Could not find the '(.+?)' column/.exec(error.message || '');
-        if (match && match[1]) {
-          delete sanitized[match[1]];
-        } else break;
-      } else break;
-
-      const retry = await supabase.from('customers').insert([sanitized]).select().single();
-      data = retry.data;
-      error = retry.error;
+    const { data, error } = await insertRows(supabase, 'customers', newCustomer);
+    if (!error && data && data[0]) {
+      console.log('[Supabase Customer Inserted Successfully]:', data[0].id);
+      return res.status(201).json({ success: true, message: 'Customer created successfully', data: data[0] });
     }
-
-    if (!error && data) {
-      console.log('[Supabase Customer Inserted Successfully]:', data.id);
-      return res.status(201).json({ success: true, message: 'Customer created successfully', data });
+    console.error('[Supabase Customer Insert Error]:', error && error.code, error && error.message);
+    if (!isMockFallbackEnabled()) {
+      return res.status(500).json({ success: false, message: `Failed to create customer: ${(error && error.message) || 'Database error'}` });
     }
   }
 
@@ -108,7 +142,7 @@ router.post('/', async (req, res) => {
 // PUT /api/customers/:id - Update customer
 router.put('/:id', async (req, res) => {
   const { id } = req.params;
-  const payload = req.body;
+  const payload = req.body || {};
 
   if (supabase) {
     const result = await updateRow(supabase, 'customers', id, payload);
@@ -116,7 +150,7 @@ router.put('/:id', async (req, res) => {
     return sendUpdateFailure(res, 'Customer', result);
   }
 
-  const index = store.customers.findIndex(c => c.id === id);
+  const index = store.customers.findIndex((c) => c.id === id);
   if (index === -1) return res.status(404).json({ success: false, message: 'Customer not found' });
   store.customers[index] = { ...store.customers[index], ...payload };
   return res.json({ success: true, message: 'Customer updated successfully', data: store.customers[index] });
@@ -127,11 +161,17 @@ router.delete('/:id', async (req, res) => {
   const { id } = req.params;
 
   if (supabase) {
-    const { error } = await supabase.from('customers').delete().eq('id', id);
-    if (!error) return res.json({ success: true, message: 'Customer deleted successfully' });
+    if (!isUUID(id)) return res.status(404).json({ success: false, message: 'Customer not found' });
+    const { data, error } = await supabase.from('customers').delete().eq('id', id).select('id');
+    if (error) {
+      console.error('[Supabase Customer Delete Error]:', error.code, error.message);
+      return res.status(500).json({ success: false, message: 'Failed to delete customer' });
+    }
+    if (!data || data.length === 0) return res.status(404).json({ success: false, message: 'Customer not found' });
+    return res.json({ success: true, message: 'Customer deleted successfully' });
   }
 
-  const index = store.customers.findIndex(c => c.id === id);
+  const index = store.customers.findIndex((c) => c.id === id);
   if (index === -1) return res.status(404).json({ success: false, message: 'Customer not found' });
   store.customers.splice(index, 1);
   return res.json({ success: true, message: 'Customer deleted successfully' });

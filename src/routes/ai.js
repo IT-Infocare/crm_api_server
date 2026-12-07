@@ -67,10 +67,10 @@ router.post('/rewrite-email', async (req, res) => {
     sender_name,
     tone = 'professional',
     instructions,
-    api_key
-  } = req.body;
+  } = req.body || {};
 
-  const anthropicKey = api_key || req.headers['x-anthropic-key'] || process.env.ANTHROPIC_API_KEY;
+  const anthropicKey = req.headers['x-anthropic-key'] || process.env.ANTHROPIC_API_KEY;
+  const anthropicModel = process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-5';
 
   if (anthropicKey) {
     try {
@@ -96,13 +96,14 @@ Instructions:
 
       const response = await fetch('https://api.anthropic.com/v1/messages', {
         method: 'POST',
+        signal: AbortSignal.timeout(15000),
         headers: {
           'Content-Type': 'application/json',
           'x-api-key': anthropicKey,
           'anthropic-version': '2023-06-01'
         },
         body: JSON.stringify({
-          model: 'claude-3-5-sonnet-20241022',
+          model: anthropicModel,
           max_tokens: 1024,
           messages: [
             { role: 'user', content: prompt }
@@ -116,7 +117,7 @@ Instructions:
         if (text) {
           return res.json({
             success: true,
-            provider: 'claude-3-5-sonnet',
+            provider: anthropicModel,
             data: {
               rewritten: text
             }

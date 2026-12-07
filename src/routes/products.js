@@ -36,10 +36,17 @@ const toRow = (item, { forCreate = false } = {}) => {
 
 // GET /api/products - List products
 router.get('/', async (req, res) => {
+  const { page, limit } = req.query;
   if (supabase) {
-    const { data, error } = await supabase.from('products').select('*').order('created_at', { ascending: false });
+    let query = supabase.from('products').select('*').order('created_at', { ascending: false });
+    if (page || limit) {
+      const pageNum = Math.max(1, parseInt(page, 10) || 1);
+      const limitNum = Math.min(500, Math.max(1, parseInt(limit, 10) || 50));
+      query = query.range((pageNum - 1) * limitNum, pageNum * limitNum - 1);
+    }
+    const { data, error } = await query;
     if (error) return dbError(res, 'List', error);
-    return res.json({ success: true, data });
+    return res.json({ success: true, data: data || [] });
   }
   return res.json({ success: true, data: store.products });
 });

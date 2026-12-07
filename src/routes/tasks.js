@@ -3,33 +3,96 @@ const router = express.Router();
 const store = require('../models/mockStore');
 const { supabase } = require('../config/db');
 const { updateRow, sendUpdateFailure } = require('../utils/dbUpdate');
-const { isUUID, resolveBranchId } = require('../utils/normalize');
+const {
+  isUUID, resolveBranchId, branchNameFor, isMockFallbackEnabled,
+} = require('../utils/normalize');
+const { sameBranch } = require('../utils/branchScope');
 const { parseTimestamp } = require('../utils/validators');
+
+const isBranchSales = (req) => req.user && req.user.role === 'branch_sales';
+
+function normalizeTaskStatus(status) {
+  const st = String(status || '').trim().toLowerCase();
+  if (['done', 'completed'].includes(st)) return 'done';
+  if (st === 'cancelled' || st === 'canceled') return 'cancelled';
+  if (['open', 'pending'].includes(st)) return 'open';
+  return null;
+}
+
+// Enforce branch scoping for branch_sales.
+router.use((req, res, next) => {
+  if (!isBranchSales(req)) return next();
+  if (!req.user.branch) return res.status(403).json({ success: false, message: 'No branch assigned to your account' });
+  if (req.method === 'GET' && req.path === '/') req.query.branch = req.user.branch;
+  if (req.method === 'POST' && req.path === '/' && req.body && typeof req.body === 'object') {
+    req.body.branch = req.user.branch;
+    delete req.body.branch_id;
+  }
+  next();
+});
+
+router.param('id', async (req, res, next, id) => {
+  if (!isBranchSales(req) || !supabase || !isUUID(id)) return next();
+  const { data } = await supabase.from('tasks').select('branch_id').eq('id', id).maybeSingle();
+  if (data && data.branch_id) {
+    const bName = await branchNameFor(supabase, data.branch_id);
+    if (!sameBranch(bName, req.user.branch)) {
+      return res.status(404).json({ success: false, message: 'Task not found' });
+    }
+  }
+  next();
+});
 
 // GET /api/tasks - List tasks
 router.get('/', async (req, res) => {
-  if (req.user && req.user.role === 'branch_sales' && req.user.branch) req.query.branch = req.user.branch;
-  const { status, priority, lead_id, branch } = req.query;
+  const { status, priority, lead_id, branch, page, limit } = req.query;
 
   if (supabase) {
     try {
-      let query = supabase.from('tasks').select('*');
-      if (status) query = query.eq('status', status);
+      let query = supabase.from('tasks').select('*').order('due_at', { ascending: true });
+      if (status && status !== 'All') {
+        const mapped = normalizeTaskStatus(status);
+        query = query.eq('status', mapped || status);
+      }
+      if (lead_id && isUUID(lead_id)) {
+        query = query.eq('lead_id', lead_id);
+      }
+      if (branch && branch !== 'All') {
+        const bId = await resolveBranchId(supabase, branch);
+        if (bId) query = query.eq('branch_id', bId);
+      }
+      if (page || limit) {
+        const pageNum = Math.max(1, parseInt(page, 10) || 1);
+        const limitNum = Math.min(500, Math.max(1, parseInt(limit, 10) || 50));
+        query = query.range((pageNum - 1) * limitNum, pageNum * limitNum - 1);
+      }
+
       const { data, error } = await query;
-      if (!error && data && data.length > 0) {
-        return res.json({ success: true, data });
+      if (!error) {
+        let rows = data || [];
+        if (priority && priority !== 'All') {
+          rows = rows.filter((t) => !t.priority || String(t.priority).toLowerCase() === priority.toLowerCase());
+        }
+        return res.json({ success: true, data: rows });
+      }
+      console.warn('[Supabase Tasks Query Warning]:', error.message);
+      if (!isMockFallbackEnabled()) {
+        return res.status(500).json({ success: false, message: 'Failed to load tasks' });
       }
     } catch (e) {
       console.warn('[Supabase Tasks Query Warning]:', e.message);
+      if (!isMockFallbackEnabled()) {
+        return res.status(500).json({ success: false, message: 'Failed to load tasks' });
+      }
     }
   }
 
   let list = [...store.tasks];
-  if (status) list = list.filter(t => (t.status || '').toLowerCase() === status.toLowerCase());
-  if (priority) list = list.filter(t => (t.priority || '').toLowerCase() === priority.toLowerCase());
-  if (lead_id) list = list.filter(t => t.lead_id === lead_id);
+  if (status && status !== 'All') list = list.filter((t) => (t.status || '').toLowerCase() === status.toLowerCase());
+  if (priority && priority !== 'All') list = list.filter((t) => (t.priority || '').toLowerCase() === priority.toLowerCase());
+  if (lead_id) list = list.filter((t) => t.lead_id === lead_id);
   if (branch && branch !== 'All') {
-    list = list.filter(t => (t.location || '').toLowerCase().includes(branch.toLowerCase()) || (t.branch || '').toLowerCase() === branch.toLowerCase());
+    list = list.filter((t) => sameBranch(t.branch || t.location, branch));
   }
 
   return res.json({ success: true, data: list });
@@ -39,20 +102,28 @@ router.get('/', async (req, res) => {
 router.get('/:id', async (req, res) => {
   const { id } = req.params;
   if (supabase) {
+    if (!isUUID(id)) return res.status(404).json({ success: false, message: 'Task not found' });
     try {
-      const { data, error } = await supabase.from('tasks').select('*').eq('id', id).single();
-      if (!error && data) return res.json({ success: true, data });
-    } catch (e) {}
+      const { data, error } = await supabase.from('tasks').select('*').eq('id', id).maybeSingle();
+      if (error) {
+        console.error('[Supabase Task Detail Error]:', error.message);
+        return res.status(500).json({ success: false, message: 'Failed to load task' });
+      }
+      if (!data) return res.status(404).json({ success: false, message: 'Task not found' });
+      return res.json({ success: true, data });
+    } catch (e) {
+      return res.status(500).json({ success: false, message: 'Failed to load task' });
+    }
   }
 
-  const task = store.tasks.find(t => t.id === id);
+  const task = store.tasks.find((t) => t.id === id);
   if (!task) return res.status(404).json({ success: false, message: 'Task not found' });
   return res.json({ success: true, data: task });
 });
 
 // POST /api/tasks - Create task
 router.post('/', async (req, res) => {
-  const payload = req.body;
+  const payload = req.body || {};
   const taskId = payload.id || 'tsk_' + Date.now();
   const newTask = {
     id: taskId,
@@ -61,15 +132,15 @@ router.post('/', async (req, res) => {
     task_type: payload.task_type || payload.taskType || 'Visit',
     time_label: payload.time_label || payload.timeLabel || 'Today',
     contact_name: payload.contact_name || payload.contactName || '',
-    phone: payload.phone || '+971 50 123 4567',
+    phone: payload.phone || '',
     location: payload.location || 'Dubai, UAE',
     description: payload.description || payload.subtitle || '',
     lead_id: payload.lead_id,
     customer_id: payload.customer_id,
     related_to_title: payload.related_to_title || payload.title || '',
-    assigned_user_id: payload.assigned_user_id || 'usr_1001',
-    assigned_user_name: payload.assigned_user_name || 'Sarah Connor',
-    due_date: payload.due_date || payload.scheduled_at || new Date(Date.now() + 86400000).toISOString(),
+    assigned_user_id: payload.assigned_user_id || (req.user && req.user.id) || 'usr_1001',
+    assigned_user_name: payload.assigned_user_name || '',
+    due_date: payload.due_at || payload.due_date || payload.scheduled_at || new Date(Date.now() + 86400000).toISOString(),
     scheduled_at: payload.scheduled_at || new Date().toISOString(),
     priority: payload.priority || 'medium',
     status: payload.status || 'pending',
@@ -78,26 +149,37 @@ router.post('/', async (req, res) => {
   };
 
   if (supabase) {
-    try {
-      // tasks.assignee_id is NOT NULL and must be a user in profiles.
-      const assigneeId = [payload.assignee_id, payload.assigned_user_id].find(isUUID);
-      if (!assigneeId) {
-        console.warn('[Supabase Task Insert Skipped]: no assignee_id (profiles user UUID) supplied; saved locally only');
-      } else {
-        const status = String(newTask.status).toLowerCase();
+    const assigneeId = [payload.assignee_id, payload.assigned_user_id, req.user && req.user.id].find(isUUID);
+    if (!assigneeId) {
+      if (!isMockFallbackEnabled()) {
+        return res.status(400).json({ success: false, message: 'assignee_id (valid user UUID) is required' });
+      }
+      console.warn('[Supabase Task Insert Skipped]: no assignee_id (profiles user UUID) supplied; saved locally only');
+    } else {
+      try {
+        const mappedStatus = newTask.is_completed ? 'done' : (normalizeTaskStatus(newTask.status) || 'open');
         const sanitized = {
           branch_id: await resolveBranchId(supabase, payload.branch_id || payload.branch || newTask.location),
           title: newTask.title,
           due_at: newTask.due_date,
-          status: ['done', 'completed'].includes(status) || newTask.is_completed ? 'done' : status === 'cancelled' ? 'cancelled' : 'open',
+          status: mappedStatus,
           assignee_id: assigneeId,
         };
         if (isUUID(newTask.lead_id)) sanitized.lead_id = newTask.lead_id;
-        const { error } = await supabase.from('tasks').insert([sanitized]);
-        if (error) console.error('[Supabase Task Insert Error]:', error.code, error.message);
+        const { data, error } = await supabase.from('tasks').insert([sanitized]).select().single();
+        if (!error && data) {
+          return res.status(201).json({ success: true, message: 'Task created successfully', data });
+        }
+        console.error('[Supabase Task Insert Error]:', error && error.code, error && error.message);
+        if (!isMockFallbackEnabled()) {
+          return res.status(500).json({ success: false, message: `Failed to create task: ${(error && error.message) || 'Database error'}` });
+        }
+      } catch (e) {
+        console.error('[Supabase Task Insert Error]:', e.message);
+        if (!isMockFallbackEnabled()) {
+          return res.status(500).json({ success: false, message: `Failed to create task: ${e.message}` });
+        }
       }
-    } catch (e) {
-      console.warn('[Supabase Task Insert Notice]:', e.message);
     }
   }
 
@@ -121,11 +203,11 @@ function buildTaskUpdate(payload) {
   }
   if (payload.status !== undefined || payload.is_completed !== undefined) {
     const st = String(payload.status || '').toLowerCase();
-    if (payload.status !== undefined && !['open', 'pending', 'done', 'completed', 'cancelled'].includes(st)) {
-      return { error: "status must be one of open, pending, done, completed, cancelled" };
+    if (payload.status !== undefined && !['open', 'pending', 'done', 'completed', 'cancelled', 'canceled'].includes(st)) {
+      return { error: 'status must be one of open, pending, done, completed, cancelled' };
     }
     const done = ['done', 'completed'].includes(st) || payload.is_completed === true;
-    update.status = done ? 'done' : st === 'cancelled' ? 'cancelled' : 'open';
+    update.status = done ? 'done' : (st === 'cancelled' || st === 'canceled') ? 'cancelled' : 'open';
     update.completed_at = done ? new Date().toISOString() : null;
   }
   if (payload.assignee_id !== undefined) {
@@ -154,7 +236,7 @@ router.put('/:id', async (req, res) => {
     return sendUpdateFailure(res, 'Task', result);
   }
 
-  const index = store.tasks.findIndex(t => t.id === id);
+  const index = store.tasks.findIndex((t) => t.id === id);
   if (index === -1) return res.status(404).json({ success: false, message: 'Task not found' });
   const { id: _ignore, ...rest } = payload;
   store.tasks[index] = { ...store.tasks[index], ...rest };
@@ -164,15 +246,18 @@ router.put('/:id', async (req, res) => {
 // PATCH /api/tasks/:id/status - Update task status
 router.patch('/:id/status', async (req, res) => {
   const { id } = req.params;
-  const { status, is_completed } = req.body;
+  const { status, is_completed } = req.body || {};
 
   if (supabase) {
-    const result = await updateRow(supabase, 'tasks', id, { status });
+    if (!isUUID(id)) return res.status(404).json({ success: false, message: 'Task not found' });
+    const built = buildTaskUpdate({ status, is_completed });
+    if (built.error) return res.status(400).json({ success: false, message: built.error });
+    const result = await updateRow(supabase, 'tasks', id, built.update);
     if (result.data) return res.json({ success: true, message: 'Task status updated', data: result.data });
     return sendUpdateFailure(res, 'Task', result);
   }
 
-  const task = store.tasks.find(t => t.id === id);
+  const task = store.tasks.find((t) => t.id === id);
   if (!task) return res.status(404).json({ success: false, message: 'Task not found' });
   if (status) task.status = status;
   if (typeof is_completed === 'boolean') task.is_completed = is_completed;
@@ -194,7 +279,7 @@ router.delete('/:id', async (req, res) => {
     return res.json({ success: true, message: 'Task deleted successfully' });
   }
 
-  const index = store.tasks.findIndex(t => t.id === id);
+  const index = store.tasks.findIndex((t) => t.id === id);
   if (index === -1) return res.status(404).json({ success: false, message: 'Task not found' });
   store.tasks.splice(index, 1);
   return res.json({ success: true, message: 'Task deleted successfully' });

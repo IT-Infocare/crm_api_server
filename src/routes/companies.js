@@ -4,7 +4,8 @@ const { randomUUID } = require('crypto');
 const store = require('../models/mockStore');
 const { supabase } = require('../config/db');
 
-const isUUID = (str) => typeof str === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str);
+const { isUUID, isMockFallbackEnabled } = require('../utils/normalize');
+const { insertRows, updateRow, sendUpdateFailure } = require('../utils/dbUpdate');
 
 const defaultCompanies = [
   {
@@ -40,7 +41,7 @@ router.get('/', async (req, res) => {
         .select('*')
         .order('created_at', { ascending: false });
 
-      if (!error && data && data.length > 0) {
+      if (!error) {
         // Fetch branch counts
         let branchCounts = {};
         try {
@@ -54,7 +55,7 @@ router.get('/', async (req, res) => {
           }
         } catch (_) {}
 
-        const mapped = data.map(c => ({
+        const mapped = (data || []).map(c => ({
           ...c,
           code: c.code || '',
           trade_licence_no: c.trade_licence_no || '',
@@ -74,8 +75,15 @@ router.get('/', async (req, res) => {
 
         return res.json({ success: true, data: mapped });
       }
+      console.error('[Supabase Companies List Error]:', error.message);
+      if (!isMockFallbackEnabled()) {
+        return res.status(500).json({ success: false, message: 'Failed to load companies' });
+      }
     } catch (e) {
       console.error('[Supabase Companies List Error]:', e);
+      if (!isMockFallbackEnabled()) {
+        return res.status(500).json({ success: false, message: 'Failed to load companies' });
+      }
     }
   }
 
@@ -102,12 +110,18 @@ router.get('/:id', async (req, res) => {
 
   if (supabase) {
     try {
-      const { data, error } = await supabase.from('companies').select('*').eq('id', id).single();
-      if (!error && data) {
+      const { data, error } = await supabase.from('companies').select('*').eq('id', id).maybeSingle();
+      if (error) {
+        console.error('[Supabase Company Detail Error]:', error.message);
+        if (!isMockFallbackEnabled()) return res.status(500).json({ success: false, message: 'Failed to load company' });
+      } else if (data) {
         return res.json({ success: true, data });
+      } else if (!isMockFallbackEnabled()) {
+        return res.status(404).json({ success: false, message: 'Company not found' });
       }
     } catch (e) {
       console.error('[Supabase Company Detail Error]:', e);
+      if (!isMockFallbackEnabled()) return res.status(500).json({ success: false, message: 'Failed to load company' });
     }
   }
 
@@ -145,27 +159,14 @@ router.post('/', async (req, res) => {
   };
 
   if (supabase) {
-    let sanitized = { ...newCompany };
-    let { data, error } = await supabase.from('companies').insert([sanitized]).select().single();
-
-    let maxRetries = 8;
-    while (error && maxRetries > 0) {
-      maxRetries--;
-      if (error.code === 'PGRST204') {
-        const match = /Could not find the '(.+?)' column/.exec(error.message || '');
-        if (match && match[1]) {
-          delete sanitized[match[1]];
-        } else break;
-      } else break;
-
-      const retry = await supabase.from('companies').insert([sanitized]).select().single();
-      data = retry.data;
-      error = retry.error;
+    const { data, error } = await insertRows(supabase, 'companies', newCompany);
+    if (!error && data && data[0]) {
+      console.log('[Supabase Company Created]:', data[0].id);
+      return res.status(201).json({ success: true, message: 'Company created successfully', data: data[0] });
     }
-
-    if (!error && data) {
-      console.log('[Supabase Company Created]:', data.id);
-      return res.status(201).json({ success: true, message: 'Company created successfully', data });
+    console.error('[Supabase Company Create Error]:', error && error.code, error && error.message);
+    if (!isMockFallbackEnabled()) {
+      return res.status(500).json({ success: false, message: `Failed to create company: ${(error && error.message) || 'Database error'}` });
     }
   }
 
@@ -197,27 +198,9 @@ router.put('/:id', async (req, res) => {
   if (payload.is_active !== undefined) updateData.is_active = payload.is_active;
 
   if (supabase) {
-    let sanitized = { ...updateData };
-    let { data, error } = await supabase.from('companies').update(sanitized).eq('id', id).select().single();
-
-    let maxRetries = 5;
-    while (error && maxRetries > 0) {
-      maxRetries--;
-      if (error.code === 'PGRST204') {
-        const match = /Could not find the '(.+?)' column/.exec(error.message || '');
-        if (match && match[1]) {
-          delete sanitized[match[1]];
-        } else break;
-      } else break;
-
-      const retry = await supabase.from('companies').update(sanitized).eq('id', id).select().single();
-      data = retry.data;
-      error = retry.error;
-    }
-
-    if (!error && data) {
-      return res.json({ success: true, message: 'Company updated successfully', data });
-    }
+    const result = await updateRow(supabase, 'companies', id, updateData);
+    if (result.data) return res.json({ success: true, message: 'Company updated successfully', data: result.data });
+    if (!isMockFallbackEnabled()) return sendUpdateFailure(res, 'Company', result);
   }
 
   const idx = store.companies.findIndex(c => c.id === id);
@@ -234,10 +217,13 @@ router.delete('/:id', async (req, res) => {
   const { id } = req.params;
 
   if (supabase) {
-    const { error } = await supabase.from('companies').delete().eq('id', id);
-    if (!error) {
-      return res.json({ success: true, message: 'Company deleted successfully' });
+    const { data, error } = await supabase.from('companies').delete().eq('id', id).select('id');
+    if (error) {
+      console.error('[Supabase Company Delete Error]:', error.code, error.message);
+      return res.status(500).json({ success: false, message: 'Failed to delete company' });
     }
+    if (!data || data.length === 0) return res.status(404).json({ success: false, message: 'Company not found' });
+    return res.json({ success: true, message: 'Company deleted successfully' });
   }
 
   const idx = store.companies.findIndex(c => c.id === id);

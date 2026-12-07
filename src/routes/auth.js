@@ -6,7 +6,11 @@ const mailer = require('../utils/mailer');
 const {
   generateCode, verifyCode, createLimiter, escapeLike, secret, MIN_PASSWORD_LENGTH,
 } = require('../utils/passwordReset');
+const { hashPassword, verifyPassword, isHashed } = require('../utils/password');
+const jwt = require('../utils/jwt');
+const { normalizeRole } = require('../middleware/auth');
 
+const loginLimiter = createLimiter(10);
 const changeLimiter = createLimiter(5);
 const forgotLimiter = createLimiter(3);
 const resetLimiter = createLimiter(5);
@@ -21,30 +25,17 @@ async function findUser(identifier) {
 }
 
 async function savePassword(user, newPassword) {
-  const { data, error } = await supabase.from('users').update({ password: newPassword }).eq('id', user.id).select('id');
+  const hashed = hashPassword(newPassword);
+  const { data, error } = await supabase.from('users').update({ password: hashed }).eq('id', user.id).select('id');
   return !error && Array.isArray(data) && data.length > 0;
 }
 
-function checkNewPassword(newPassword, oldPassword) {
+function checkNewPassword(newPassword, storedPassword) {
   if (typeof newPassword !== 'string' || newPassword.length < MIN_PASSWORD_LENGTH) {
     return `New password must be at least ${MIN_PASSWORD_LENGTH} characters`;
   }
-  if (newPassword === oldPassword) return 'New password must be different from the current one';
+  if (verifyPassword(storedPassword, newPassword)) return 'New password must be different from the current one';
   return null;
-}
-
-const crypto = require('crypto');
-const jwt = require('../utils/jwt');
-const { normalizeRole } = require('../middleware/auth');
-
-const loginLimiter = createLimiter(10);
-
-// Passwords are stored as-is in users.password (existing scheme); compare in constant time.
-function passwordMatches(stored, given) {
-  if (typeof stored !== 'string' || typeof given !== 'string' || !stored) return false;
-  const a = crypto.createHash('sha256').update(stored).digest();
-  const b = crypto.createHash('sha256').update(given).digest();
-  return crypto.timingSafeEqual(a, b);
 }
 
 function publicUser(user) {
@@ -78,9 +69,19 @@ router.post('/login', async (req, res) => {
   if (!supabase) return res.status(503).json({ success: false, message: 'Login is unavailable right now' });
 
   const user = await findUser(loginInput);
-  if (!user || !passwordMatches(user.password, password)) {
+  if (!user || !verifyPassword(user.password, password)) {
     return res.status(401).json({ success: false, message: 'Invalid username or password' });
   }
+
+  // Transparently upgrade legacy plaintext password to scrypt hash on login.
+  if (!isHashed(user.password)) {
+    try {
+      await savePassword(user, password);
+    } catch (err) {
+      console.warn('[Auth] Password rehash upgrade skipped:', err.message);
+    }
+  }
+
   loginLimiter.clear(key);
   return res.json({
     success: true,
@@ -105,7 +106,7 @@ router.post('/change-password', async (req, res) => {
 
   const user = await findUser(identifier);
   // Only the real current password is accepted here (no shared/default passwords).
-  if (!user || user.password !== current_password) {
+  if (!user || !verifyPassword(user.password, current_password)) {
     return res.status(401).json({ success: false, message: 'Current password is incorrect' });
   }
   const problem = checkNewPassword(new_password, user.password);
@@ -199,7 +200,7 @@ router.post('/refresh', async (req, res) => {
   if (!supabase) return res.status(503).json({ success: false, message: 'Unavailable' });
   const { data } = await supabase.from('users').select('*').eq('id', req.user.id).limit(1);
   if (!data || !data[0]) return res.status(401).json({ success: false, message: 'Invalid or expired token' });
-  return res.json({ success: true, data: issue(data[0]) });
+  return res.json({ success: true, data: { ...issue(data[0]), user: publicUser(data[0]) } });
 });
 
 module.exports = router;

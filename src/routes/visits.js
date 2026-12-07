@@ -2,7 +2,34 @@ const express = require('express');
 const router = express.Router();
 const store = require('../models/mockStore');
 const { supabase } = require('../config/db');
-const { isUUID, resolveBranchId, branchNameFor } = require('../utils/normalize');
+const { isUUID, resolveBranchId, branchNameFor, isMockFallbackEnabled } = require('../utils/normalize');
+const { sameBranch } = require('../utils/branchScope');
+
+const isBranchSales = (req) => req.user && req.user.role === 'branch_sales';
+
+router.use((req, res, next) => {
+  if (!isBranchSales(req)) return next();
+  if (!req.user.branch) return res.status(403).json({ success: false, message: 'No branch assigned to your account' });
+  if (req.method === 'GET' && req.path === '/') req.query.branch = req.user.branch;
+  const writesVisit = (req.method === 'POST' && req.path === '/') || (req.method === 'PUT' && /^\/[^/]+$/.test(req.path));
+  if (writesVisit && req.body && typeof req.body === 'object') {
+    req.body.branch = req.user.branch;
+    delete req.body.branch_id;
+  }
+  next();
+});
+
+router.param('id', async (req, res, next, id) => {
+  if (!isBranchSales(req) || !supabase || !isUUID(id)) return next();
+  const { data } = await supabase.from('activities').select('branch_id').eq('id', id).eq('type', 'visit').maybeSingle();
+  if (data && data.branch_id) {
+    const bName = await branchNameFor(supabase, data.branch_id);
+    if (!sameBranch(bName, req.user.branch)) {
+      return res.status(404).json({ success: false, message: 'Visit not found' });
+    }
+  }
+  next();
+});
 
 // Field visits are stored in Supabase as activities (type = 'visit').
 // The visit details that activities has no column for are written as
@@ -13,7 +40,7 @@ function visitBody(v) {
   if (v.contact_name) lines.push(`Contact: ${v.contact_name}`);
   if (v.mobile) lines.push(`Mobile: ${v.mobile}`);
   if (v.interests && v.interests.length) lines.push(`Interested in: ${v.interests.join(', ')}`);
-  if (v.notes) lines.push(`Notes: ${v.notes}`);
+  if (v.notes) lines.push(`Notes: ${String(v.notes).replace(/\r?\n/g, ' ')}`);
   if (v.location_address) lines.push(`Location: ${v.location_address}`);
   if (v.photo_count) lines.push(`Photos: ${v.photo_count}`);
   if (v.has_voice_note) lines.push(`Voice note: ${v.voice_note_duration_seconds || 0}s`);
@@ -76,9 +103,6 @@ function visitFromPayload(payload, id) {
   };
 }
 
-// activities has CHECK (lead_id OR deal_id), so every visit must hang off a
-// lead: use the given lead_id, else the newest lead with the same phone or
-// contact + company, else create a direct-visit lead for it.
 async function findOrCreateLeadId(v, branchId) {
   const lat = v.latitude != null && v.latitude !== '' ? Number(v.latitude) : null;
   const lon = v.longitude != null && v.longitude !== '' ? Number(v.longitude) : null;
@@ -167,34 +191,48 @@ async function visitToActivityRow(v, branchIdOrName) {
 
 // GET /api/visits - List all visits
 router.get('/', async (req, res) => {
-  const { branch, search } = req.query;
+  const { branch, search, page, limit } = req.query;
 
   if (supabase) {
     try {
       let query = supabase.from('activities').select('*').eq('type', 'visit').order('occurred_at', { ascending: false });
-      if (branch && branch !== 'All') query = query.eq('branch_id', await resolveBranchId(supabase, branch));
+      if (branch && branch !== 'All') {
+        const bId = await resolveBranchId(supabase, branch);
+        if (bId) query = query.eq('branch_id', bId);
+      }
+      if (page || limit) {
+        const pageNum = Math.max(1, parseInt(page, 10) || 1);
+        const limitNum = Math.min(500, Math.max(1, parseInt(limit, 10) || 50));
+        query = query.range((pageNum - 1) * limitNum, pageNum * limitNum - 1);
+      }
       const { data, error } = await query;
-      if (error) console.warn('[Supabase Visits Query Notice]:', error.message);
-      if (!error && data && true) {
-        let list = await Promise.all(data.map(activityToVisit));
+      if (!error) {
+        let list = await Promise.all((data || []).map(activityToVisit));
         if (search) {
           const q = search.toLowerCase();
-          list = list.filter(v => [v.company_or_site, v.contact_name, v.location_address].some(x => (x || '').toLowerCase().includes(q)));
+          list = list.filter((v) => [v.company_or_site, v.contact_name, v.location_address].some((x) => (x || '').toLowerCase().includes(q)));
         }
         return res.json({ success: true, data: list });
       }
+      console.warn('[Supabase Visits Query Notice]:', error.message);
+      if (!isMockFallbackEnabled()) {
+        return res.status(500).json({ success: false, message: 'Failed to load visits' });
+      }
     } catch (e) {
       console.warn('[Supabase Visits Query Notice]:', e.message);
+      if (!isMockFallbackEnabled()) {
+        return res.status(500).json({ success: false, message: 'Failed to load visits' });
+      }
     }
   }
 
   let list = [...(store.visits || [])];
   if (branch && branch !== 'All') {
-    list = list.filter(v => (v.branch || '').toLowerCase() === branch.toLowerCase());
+    list = list.filter((v) => sameBranch(v.branch, branch));
   }
   if (search) {
     const q = search.toLowerCase();
-    list = list.filter(v =>
+    list = list.filter((v) =>
       (v.company_or_site && v.company_or_site.toLowerCase().includes(q)) ||
       (v.contact_name && v.contact_name.toLowerCase().includes(q)) ||
       (v.location_address && v.location_address.toLowerCase().includes(q))
@@ -206,18 +244,21 @@ router.get('/', async (req, res) => {
 // GET /api/visits/:id
 router.get('/:id', async (req, res) => {
   const { id } = req.params;
-  if (supabase && isUUID(id)) {
-    const { data } = await supabase.from('activities').select('*').eq('id', id).eq('type', 'visit').single();
+  if (supabase) {
+    if (!isUUID(id)) return res.status(404).json({ success: false, message: 'Visit not found' });
+    const { data, error } = await supabase.from('activities').select('*').eq('id', id).eq('type', 'visit').maybeSingle();
+    if (error) return res.status(500).json({ success: false, message: 'Failed to load visit' });
     if (data) return res.json({ success: true, data: await activityToVisit(data) });
+    if (!isMockFallbackEnabled()) return res.status(404).json({ success: false, message: 'Visit not found' });
   }
-  const visit = (store.visits || []).find(v => v.id === id);
+  const visit = (store.visits || []).find((v) => v.id === id);
   if (!visit) return res.status(404).json({ success: false, message: 'Visit not found' });
   return res.json({ success: true, data: visit });
 });
 
 // POST /api/visits - Log a field visit
 router.post('/', async (req, res) => {
-  const payload = req.body;
+  const payload = req.body || {};
   const newVisit = visitFromPayload(payload, payload.id || 'vst_' + Date.now());
 
   if (supabase) {
@@ -225,7 +266,6 @@ router.post('/', async (req, res) => {
       const row = await visitToActivityRow(newVisit, payload.branch_id);
       const { data, error } = await supabase.from('activities').insert([row]).select().single();
       if (!error && data) {
-        // The Supabase id replaces the app's temporary id.
         return res.status(201).json({
           success: true,
           message: 'Visit logged and synced with CRM database',
@@ -233,11 +273,14 @@ router.post('/', async (req, res) => {
         });
       }
       console.error('[Supabase Visit Insert Error]:', error && error.code, error && error.message);
-      if (process.env.ENABLE_MOCK_FALLBACK !== 'true') {
+      if (!isMockFallbackEnabled()) {
         return res.status(500).json({ success: false, message: `Failed to save visit: ${error && error.message}` });
       }
     } catch (e) {
       console.error('[Supabase Visit Insert Error]:', e.message);
+      if (!isMockFallbackEnabled()) {
+        return res.status(500).json({ success: false, message: `Failed to save visit: ${e.message}` });
+      }
     }
   }
 
@@ -254,17 +297,22 @@ router.post('/', async (req, res) => {
 // PUT /api/visits/:id - Update visit
 router.put('/:id', async (req, res) => {
   const { id } = req.params;
-  const payload = req.body;
+  const payload = req.body || {};
 
-  if (supabase && isUUID(id)) {
+  if (supabase) {
+    if (!isUUID(id)) return res.status(404).json({ success: false, message: 'Visit not found' });
     const updated = visitFromPayload({ ...payload, id }, id);
     const row = await visitToActivityRow(updated, payload.branch_id);
-    const { data, error } = await supabase.from('activities').update(row).eq('id', id).eq('type', 'visit').select().single();
-    if (!error && data) return res.json({ success: true, message: 'Visit updated', data: await activityToVisit(data) });
-    if (error && error.code !== 'PGRST116') console.error('[Supabase Visit Update Error]:', error.code, error.message);
+    const { data, error } = await supabase.from('activities').update(row).eq('id', id).eq('type', 'visit').select().maybeSingle();
+    if (error) {
+      console.error('[Supabase Visit Update Error]:', error.code, error.message);
+      return res.status(500).json({ success: false, message: 'Failed to update visit' });
+    }
+    if (!data) return res.status(404).json({ success: false, message: 'Visit not found' });
+    return res.json({ success: true, message: 'Visit updated', data: await activityToVisit(data) });
   }
 
-  const index = (store.visits || []).findIndex(v => v.id === id);
+  const index = (store.visits || []).findIndex((v) => v.id === id);
   if (index === -1) return res.status(404).json({ success: false, message: 'Visit not found' });
   store.visits[index] = { ...store.visits[index], ...payload };
   return res.json({ success: true, message: 'Visit updated', data: store.visits[index] });
@@ -273,14 +321,19 @@ router.put('/:id', async (req, res) => {
 // DELETE /api/visits/:id - Delete visit
 router.delete('/:id', async (req, res) => {
   const { id } = req.params;
-  if (supabase && isUUID(id)) {
-    const { error } = await supabase.from('activities').delete().eq('id', id).eq('type', 'visit');
-    if (error) console.error('[Supabase Visit Delete Error]:', error.code, error.message);
+  if (supabase) {
+    if (!isUUID(id)) return res.status(404).json({ success: false, message: 'Visit not found' });
+    const { data, error } = await supabase.from('activities').delete().eq('id', id).eq('type', 'visit').select('id');
+    if (error) {
+      console.error('[Supabase Visit Delete Error]:', error.code, error.message);
+      return res.status(500).json({ success: false, message: 'Failed to delete visit' });
+    }
+    if (!data || data.length === 0) return res.status(404).json({ success: false, message: 'Visit not found' });
+    return res.json({ success: true, message: 'Visit deleted successfully' });
   }
-  const index = (store.visits || []).findIndex(v => v.id === id);
-  if (index !== -1) {
-    store.visits.splice(index, 1);
-  }
+  const index = (store.visits || []).findIndex((v) => v.id === id);
+  if (index === -1) return res.status(404).json({ success: false, message: 'Visit not found' });
+  store.visits.splice(index, 1);
   return res.json({ success: true, message: 'Visit deleted successfully' });
 });
 

@@ -1,6 +1,11 @@
+require('dotenv').config();
 const { Client } = require('pg');
 
-const connectionString = 'postgresql://postgres:InfocareDB%40168@db.hqijrtdyvtaclifrbuuc.supabase.co:5432/postgres';
+const connectionString = process.env.DATABASE_URL;
+if (!connectionString) {
+  console.error('[FATAL] DATABASE_URL environment variable is required to run init_db.js');
+  process.exit(1);
+}
 
 const sql = `
 -- 1. LEADS TABLE

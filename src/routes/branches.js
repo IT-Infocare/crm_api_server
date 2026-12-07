@@ -4,7 +4,8 @@ const { randomUUID } = require('crypto');
 const store = require('../models/mockStore');
 const { supabase } = require('../config/db');
 
-const isUUID = (str) => typeof str === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str);
+const { isUUID, clearBranchCache, isMockFallbackEnabled } = require('../utils/normalize');
+const { insertRows, updateRow, sendUpdateFailure } = require('../utils/dbUpdate');
 
 const defaultCompanyId = '11111111-2222-3333-4444-555555555555';
 
@@ -90,8 +91,8 @@ router.get('/', async (req, res) => {
   if (supabase) {
     try {
       const { data, error } = await supabase.from('branches').select('*').order('created_at', { ascending: false });
-      if (!error && data && data.length > 0) {
-        const mapped = data.map(b => ({
+      if (!error) {
+        const mapped = (data || []).map(b => ({
           ...b,
           company_id: b.company_id || defaultCompanyId,
           company_name: b.company_name || 'InfoCare Systems',
@@ -114,8 +115,15 @@ router.get('/', async (req, res) => {
         }));
         return res.json({ success: true, data: mapped });
       }
+      console.error('[Supabase Branches List Error]:', error.message);
+      if (!isMockFallbackEnabled()) {
+        return res.status(500).json({ success: false, message: 'Failed to load branches' });
+      }
     } catch (e) {
       console.error('[Supabase Branches List Error]:', e);
+      if (!isMockFallbackEnabled()) {
+        return res.status(500).json({ success: false, message: 'Failed to load branches' });
+      }
     }
   }
   return res.json({ success: true, data: store.branches });
@@ -154,27 +162,15 @@ router.post('/', async (req, res) => {
   };
 
   if (supabase) {
-    let sanitized = { ...newBranch };
-    let { data, error } = await supabase.from('branches').insert([sanitized]).select().single();
-
-    let maxRetries = 8;
-    while (error && maxRetries > 0) {
-      maxRetries--;
-      if (error.code === 'PGRST204') {
-        const match = /Could not find the '(.+?)' column/.exec(error.message || '');
-        if (match && match[1]) {
-          delete sanitized[match[1]];
-        } else break;
-      } else break;
-
-      const retry = await supabase.from('branches').insert([sanitized]).select().single();
-      data = retry.data;
-      error = retry.error;
+    const { data, error } = await insertRows(supabase, 'branches', newBranch);
+    if (!error && data && data[0]) {
+      clearBranchCache();
+      console.log('[Supabase Branch Created]:', data[0].id);
+      return res.status(201).json({ success: true, message: 'Branch created successfully', data: { ...data[0], timezone: tz } });
     }
-
-    if (!error && data) {
-      console.log('[Supabase Branch Created]:', data.id);
-      return res.status(201).json({ success: true, message: 'Branch created successfully', data: { ...data, timezone: tz } });
+    console.error('[Supabase Branch Create Error]:', error && error.code, error && error.message);
+    if (!isMockFallbackEnabled()) {
+      return res.status(500).json({ success: false, message: `Failed to create branch: ${(error && error.message) || 'Database error'}` });
     }
   }
 
@@ -221,27 +217,12 @@ router.put('/:id', async (req, res) => {
   if (payload.isActive !== undefined) updateData.is_active = payload.isActive;
 
   if (supabase) {
-    let sanitized = { ...updateData };
-    let { data, error } = await supabase.from('branches').update(sanitized).eq('id', id).select().single();
-
-    let maxRetries = 5;
-    while (error && maxRetries > 0) {
-      maxRetries--;
-      if (error.code === 'PGRST204') {
-        const match = /Could not find the '(.+?)' column/.exec(error.message || '');
-        if (match && match[1]) {
-          delete sanitized[match[1]];
-        } else break;
-      } else break;
-
-      const retry = await supabase.from('branches').update(sanitized).eq('id', id).select().single();
-      data = retry.data;
-      error = retry.error;
+    const result = await updateRow(supabase, 'branches', id, updateData);
+    if (result.data) {
+      clearBranchCache();
+      return res.json({ success: true, message: 'Branch updated successfully', data: { ...result.data, timezone: updateData.timezone || result.data.timezone || 'Asia/Dubai' } });
     }
-
-    if (!error && data) {
-      return res.json({ success: true, message: 'Branch updated successfully', data: { ...data, timezone: updateData.timezone || 'Asia/Dubai' } });
-    }
+    if (!isMockFallbackEnabled()) return sendUpdateFailure(res, 'Branch', result);
   }
 
   const index = store.branches.findIndex(b => b.id === id);
@@ -258,10 +239,14 @@ router.delete('/:id', async (req, res) => {
   const { id } = req.params;
 
   if (supabase) {
-    const { error } = await supabase.from('branches').delete().eq('id', id);
-    if (!error) {
-      return res.json({ success: true, message: 'Branch deleted successfully' });
+    const { data, error } = await supabase.from('branches').delete().eq('id', id).select('id');
+    if (error) {
+      console.error('[Supabase Branch Delete Error]:', error.code, error.message);
+      return res.status(500).json({ success: false, message: 'Failed to delete branch' });
     }
+    if (!data || data.length === 0) return res.status(404).json({ success: false, message: 'Branch not found' });
+    clearBranchCache();
+    return res.json({ success: true, message: 'Branch deleted successfully' });
   }
 
   const index = store.branches.findIndex(b => b.id === id);

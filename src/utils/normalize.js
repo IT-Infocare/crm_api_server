@@ -9,24 +9,47 @@ const isUUID = (str) =>
 
 let branchCache = null;
 let branchCacheAt = 0;
+let branchFetchPromise = null;
 const BRANCH_CACHE_MS = 5 * 60 * 1000;
 
 async function getBranches(supabase) {
   if (branchCache && Date.now() - branchCacheAt < BRANCH_CACHE_MS) return branchCache;
-  const { data, error } = await supabase.from('branches').select('id, code, name, city, short_name');
-  if (error) {
-    console.warn('[Branch Lookup Warning]:', error.message);
-    return branchCache || [];
+  if (!branchFetchPromise) {
+    branchFetchPromise = Promise.resolve(
+      supabase.from('branches').select('id, code, name, city, short_name')
+    )
+      .then(({ data, error }) => {
+        if (error) {
+          console.warn('[Branch Lookup Warning]:', error.message);
+          return branchCache || [];
+        }
+        branchCache = data || [];
+        branchCacheAt = Date.now();
+        return branchCache;
+      })
+      .catch((err) => {
+        console.warn('[Branch Lookup Warning]:', err.message);
+        return branchCache || [];
+      })
+      .finally(() => {
+        branchFetchPromise = null;
+      });
   }
-  branchCache = data || [];
-  branchCacheAt = Date.now();
-  return branchCache;
+  return branchFetchPromise;
+}
+
+function clearBranchCache() {
+  branchCache = null;
+  branchCacheAt = 0;
+  branchFetchPromise = null;
 }
 
 const BRANCH_ALIASES = {
   DXB: ['dxb', 'dubai'],
   RAK: ['rak', 'ras al khaimah', 'ras al-khaimah'],
   FZC: ['fzc', 'shj', 'sharjah'],
+  KER: ['ker', 'kerala', 'kochi'],
+  IRQ: ['irq', 'iraq', 'baghdad'],
 };
 
 /**
@@ -65,8 +88,18 @@ async function resolveBranchId(supabase, branchIdOrName) {
 async function branchNameFor(supabase, branchId) {
   const b = (await getBranches(supabase)).find((x) => x.id === branchId);
   if (!b) return 'Dubai';
-  return { DXB: 'Dubai', RAK: 'RAK', FZC: 'Sharjah' }[(b.code || '').toUpperCase()] || b.city || b.name;
+  return { DXB: 'Dubai', RAK: 'RAK', FZC: 'Sharjah', SHJ: 'Sharjah', KER: 'Kerala', IRQ: 'Iraq' }[(b.code || '').toUpperCase()] || b.city || b.name;
 }
+
+/** Sanitize user input before interpolating into a PostgREST .or() filter string. */
+function sanitizePostgrestValue(value) {
+  return String(value || '')
+    .replace(/[,()\\]/g, ' ')
+    .replace(/[%_*]/g, '')
+    .trim();
+}
+
+const isMockFallbackEnabled = () => process.env.ENABLE_MOCK_FALLBACK === 'true';
 
 const toCode = (v) => String(v || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
 
@@ -109,8 +142,11 @@ function normalizeActivityType(type) {
 module.exports = {
   isUUID,
   getBranches,
+  clearBranchCache,
   resolveBranchId,
   branchNameFor,
+  sanitizePostgrestValue,
+  isMockFallbackEnabled,
   normalizeLeadSource,
   normalizeLeadStage,
   normalizeActivityType,

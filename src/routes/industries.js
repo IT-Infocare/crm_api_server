@@ -3,6 +3,7 @@ const router = express.Router();
 const { randomUUID } = require('crypto');
 const store = require('../models/mockStore');
 const { supabase } = require('../config/db');
+const { isMockFallbackEnabled } = require('../utils/normalize');
 
 if (!store.industries) store.industries = [];
 
@@ -27,6 +28,9 @@ router.get('/', async (req, res) => {
     const { data, error } = await supabase.from('industries').select('*').order('name', { ascending: true });
     if (!error) return res.json({ success: true, data: data || [] });
     console.error('[Supabase Industries List Error]:', error.message);
+    if (!isMockFallbackEnabled()) {
+      return res.status(500).json({ success: false, message: error.message || 'Failed to load industries' });
+    }
   }
   return res.json({ success: true, data: store.industries });
 });

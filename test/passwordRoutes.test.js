@@ -51,6 +51,7 @@ const origLog = console.log;
 console.log = (...a) => { logs.push(a.join(' ')); };
 
 const authRoutes = require('../src/routes/auth');
+const { isHashed, verifyPassword } = require('../src/utils/password');
 const app = express();
 app.use(express.json());
 app.use('/api/auth', authRoutes);
@@ -84,10 +85,12 @@ test('change-password enforces length and difference', async () => {
   assert.strictEqual((await post('/change-password', { username: 'sam', current_password: 'old-password', new_password: 'old-password' })).status, 400);
 });
 
-test('change-password succeeds and login-style lookup is case-insensitive', async () => {
+test('change-password succeeds, hashes password, and login-style lookup is case-insensitive', async () => {
   const r = await post('/change-password', { username: 'SAM', current_password: 'old-password', new_password: 'new-password-1' });
   assert.strictEqual(r.status, 200);
-  assert.strictEqual(users[1].password, 'new-password-1');
+  assert.ok(isHashed(users[1].password));
+  assert.ok(verifyPassword(users[1].password, 'new-password-1'));
+  assert.ok(!verifyPassword(users[1].password, 'old-password'));
 });
 
 test('forgot-password logs a code for the admin when email is not configured, and answers the same for unknown users', async () => {
@@ -104,7 +107,8 @@ test('reset-password needs the right code, then works once', async () => {
   assert.strictEqual((await post('/reset-password', { username: 'sam', code: '000000' === code ? '111111' : '000000', new_password: 'reset-pass-99' })).status, 400);
   const ok = await post('/reset-password', { username: 'sam', code, new_password: 'reset-pass-99' });
   assert.strictEqual(ok.status, 200);
-  assert.strictEqual(users[1].password, 'reset-pass-99');
+  assert.ok(isHashed(users[1].password));
+  assert.ok(verifyPassword(users[1].password, 'reset-pass-99'));
   // The password changed, so the same code is now dead.
   assert.strictEqual((await post('/reset-password', { username: 'sam', code, new_password: 'another-pass-1' })).status, 400);
 });

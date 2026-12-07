@@ -1,6 +1,8 @@
 const express = require('express');
 const router = express.Router();
 const store = require('../models/mockStore');
+const { supabase } = require('../config/db');
+const { isMockFallbackEnabled } = require('../utils/normalize');
 
 // GET /api/settings
 router.get('/', (req, res) => {
@@ -9,47 +11,34 @@ router.get('/', (req, res) => {
 
 // PUT /api/settings
 router.put('/', (req, res) => {
-  store.settings = { ...store.settings, ...req.body };
+  store.settings = { ...store.settings, ...(req.body || {}) };
   return res.json({ success: true, message: 'Settings updated', data: store.settings });
 });
 
-const { supabase } = require('../config/db');
-
-// GET /api/settings/branches
-router.get('/branches', async (req, res) => {
-  if (supabase) {
-    try {
-      const { data, error } = await supabase.from('branches').select('*');
-      if (!error && data && data.length > 0) {
-        const mapped = data.map(b => ({
-          ...b,
-          short_name: (b.short_name || b.shortName || '').trim() || (b.code === 'RAK' ? 'RAK' : (b.code === 'SHJ' || b.code === 'FZC' ? 'Sharjah' : (b.code === 'DXB' ? 'Dubai' : (b.city || b.code || b.name)))),
-        }));
-        return res.json({ success: true, data: mapped });
-      }
-    } catch (e) {}
-  }
-  return res.json({
-    success: true,
-    data: store.branches || [
-      { id: 'br_01', name: 'Infocare Surveillance Systems LLC Dubai', short_name: 'Dubai', code: 'DXB', is_active: true },
-      { id: 'br_02', name: 'Infocare Surveillance Systems LLC — RAK', short_name: 'RAK', code: 'RAK', is_active: true },
-      { id: 'br_03', name: 'Infocare Systems FZC', short_name: 'Sharjah', code: 'FZC', is_active: true },
-    ]
-  });
-});
-
 // GET /api/settings/users - List CRM users
+// Note: /api/settings/branches is handled by branchRoutes mounted in src/app.js.
 router.get('/users', async (req, res) => {
   if (supabase) {
     try {
-      const { data, error } = await supabase.from('users').select('id, username, name, email, role, branch, phone, created_at');
-      if (!error && data && data.length > 0) {
-        return res.json({ success: true, data });
+      const { data, error } = await supabase
+        .from('users')
+        .select('id, username, name, email, role, branch, phone, created_at');
+      if (!error) return res.json({ success: true, data: data || [] });
+      console.error('[Supabase Settings Users Error]:', error.message);
+      if (!isMockFallbackEnabled()) {
+        return res.status(500).json({ success: false, message: 'Failed to load users' });
       }
-    } catch (e) {}
+    } catch (e) {
+      console.error('[Supabase Settings Users Error]:', e.message);
+      if (!isMockFallbackEnabled()) {
+        return res.status(500).json({ success: false, message: 'Failed to load users' });
+      }
+    }
   }
-  return res.json({ success: true, data: store.users || [] });
+  return res.json({
+    success: true,
+    data: (store.users || []).map(({ password, ...rest }) => rest),
+  });
 });
 
 module.exports = router;

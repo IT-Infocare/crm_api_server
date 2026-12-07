@@ -37,8 +37,23 @@ function verifyCode(user, code, now = Date.now()) {
 // In-memory attempt limiter (one Render instance): `max` hits per window per key.
 function createLimiter(max, windowMs = WINDOW_MS) {
   const hits = new Map();
+  const MAX_ENTRIES = 5000;
+  function prune(now) {
+    for (const [k, v] of hits) {
+      if (v.resetAt <= now) hits.delete(k);
+    }
+    if (hits.size > MAX_ENTRIES) {
+      const overflow = hits.size - MAX_ENTRIES;
+      let removed = 0;
+      for (const k of hits.keys()) {
+        hits.delete(k);
+        if (++removed >= overflow) break;
+      }
+    }
+  }
   return {
     allow(key, now = Date.now()) {
+      if (hits.size >= 500) prune(now);
       const entry = hits.get(key);
       if (!entry || entry.resetAt <= now) {
         hits.set(key, { count: 1, resetAt: now + windowMs });
