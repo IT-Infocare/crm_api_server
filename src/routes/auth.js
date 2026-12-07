@@ -20,7 +20,11 @@ async function findUser(identifier) {
   if (!id || !supabase) return null;
   const column = id.includes('@') ? 'email' : 'username';
   const { data, error } = await supabase.from('users').select('*').ilike(column, escapeLike(id)).limit(1);
-  if (error || !data || data.length === 0) return null;
+  if (error) {
+    console.error('[Auth] Supabase users lookup error:', error.code, error.message);
+    return null;
+  }
+  if (!data || data.length === 0) return null;
   return data[0];
 }
 
