@@ -15,7 +15,7 @@ const { requireRole } = require('../middleware/auth');
 
 const BUCKET = process.env.ATTACHMENTS_BUCKET || 'attachments';
 const MAX_SIZE = 10 * 1024 * 1024; // 10 MB
-const DOWNLOAD_TTL = 300; // seconds
+const DOWNLOAD_TTL = 3600; // seconds (1 hour)
 
 const ALLOWED = {
   pdf: ['application/pdf'],
@@ -77,13 +77,35 @@ module.exports = function attachmentRoutes(entityType) {
   router.use(loadParent);
 
   const withUrl = async (row) => {
+    let view_url = null;
     let download_url = null;
     if (supabase) {
-      const { data } = await supabase.storage.from(BUCKET).createSignedUrl(row.storage_path, DOWNLOAD_TTL, { download: row.file_name });
-      download_url = data ? data.signedUrl : null;
+      const [viewRes, dlRes] = await Promise.all([
+        supabase.storage.from(BUCKET).createSignedUrl(row.storage_path, DOWNLOAD_TTL),
+        supabase.storage.from(BUCKET).createSignedUrl(row.storage_path, DOWNLOAD_TTL, { download: row.file_name }),
+      ]);
+      view_url = viewRes.data ? viewRes.data.signedUrl : null;
+      download_url = dlRes.data ? dlRes.data.signedUrl : null;
     }
-    return { ...row, download_url, download_url_expires_in: DOWNLOAD_TTL };
+    return {
+      ...row,
+      view_url,
+      download_url,
+      download_url_expires_in: DOWNLOAD_TTL,
+    };
   };
+
+  // GET /:id/attachments/:attachmentId/url -> fresh signed view_url & download_url
+  router.get('/:attachmentId/url', async (req, res) => {
+    const { id, attachmentId } = req.params;
+    if (!isUUID(attachmentId)) return res.status(404).json({ success: false, message: 'Attachment not found' });
+    if (!supabase) return res.status(404).json({ success: false, message: 'Attachment not found' });
+    const { data: row, error } = await supabase.from('attachments').select('*')
+      .eq('id', attachmentId).eq('entity_type', entityType).eq('entity_id', id).maybeSingle();
+    if (error) return res.status(500).json({ success: false, message: 'Failed to look up attachment' });
+    if (!row) return res.status(404).json({ success: false, message: 'Attachment not found' });
+    return res.json({ success: true, data: await withUrl(row) });
+  });
 
   // GET /:id/attachments
   router.get('/', async (req, res) => {
