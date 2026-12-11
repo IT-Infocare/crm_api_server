@@ -418,3 +418,35 @@ test('dashboard follow-ups: mine=true scopes per user and sorts today/upcoming/o
   assert.strictEqual(adminRes.json.data.today.length, 1);
   assert.strictEqual(adminRes.json.data.today[0].company_name, 'Admin Only Co');
 });
+
+test('lead activities completion: supports POST/PUT is_completed and materializing synthetic intake activity', async () => {
+  const admin = await login('admin', 'pw-admin-123');
+  const leadId = LEAD_KER;
+
+  // Materialize synthetic act_intake_<leadId> as completed
+  const synthRes = await call('PUT', `/leads/${leadId}/activities/act_intake_${leadId}`, {
+    token: admin,
+    body: { type: 'lead_created', description: 'Lead captured', is_completed: true },
+  });
+  assert.strictEqual(synthRes.status, 200);
+  assert.strictEqual(synthRes.json.data.is_completed, true);
+  assert.ok(synthRes.json.data.completed_at);
+
+  // Toggle completed -> pending -> completed on real activity UUID
+  const actId = synthRes.json.data.id;
+  const undoRes = await call('PUT', `/leads/${leadId}/activities/${actId}`, {
+    token: admin,
+    body: { type: 'note', description: 'Lead captured', is_completed: false },
+  });
+  assert.strictEqual(undoRes.status, 200);
+  assert.strictEqual(undoRes.json.data.is_completed, false);
+  assert.strictEqual(undoRes.json.data.completed_at, null);
+
+  // POST new completed activity directly (e.g. completing a follow-up)
+  const postRes = await call('POST', `/leads/${leadId}/activities`, {
+    token: admin,
+    body: { type: 'call', description: 'Completed Call follow-up', is_completed: true },
+  });
+  assert.strictEqual(postRes.status, 201);
+  assert.strictEqual(postRes.json.data.is_completed, true);
+});

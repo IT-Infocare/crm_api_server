@@ -741,6 +741,44 @@ router.post('/:id/convert', async (req, res) => {
   return res.json({ success: true, message: 'Lead converted to Customer', data: { customer: newCustomer, lead } });
 });
 
+const COMPLETED_TAG_RE = /\s*\[COMPLETED:([^\]]*)\]/i;
+
+function parseActivityRow(row) {
+  if (!row) return row;
+  const rawBody = String(row.body || '');
+  const tagMatch = COMPLETED_TAG_RE.exec(rawBody);
+  const cleanBody = rawBody.replace(COMPLETED_TAG_RE, '').trim();
+  const isCompleted = row.is_completed === true || Boolean(row.completed_at) || Boolean(tagMatch);
+  const completedAt = row.completed_at || (tagMatch && tagMatch[1] ? tagMatch[1] : null);
+  let createdBy = row.created_by;
+  if (!createdBy || isUUID(createdBy)) {
+    const loggedBy = /^Logged by\s+(.+)$/i.exec(cleanBody);
+    if (loggedBy) createdBy = loggedBy[1].trim();
+  }
+  return {
+    ...row,
+    description: row.description || row.summary || '',
+    body: cleanBody || null,
+    created_by: createdBy || 'User',
+    is_completed: isCompleted,
+    completed_at: completedAt,
+  };
+}
+
+function withCompletionInBody(body, isCompleted, completedAt) {
+  const clean = String(body || '').replace(COMPLETED_TAG_RE, '').trim();
+  if (!isCompleted) return clean || null;
+  const stamp = completedAt || new Date().toISOString();
+  return clean ? `${clean} [COMPLETED:${stamp}]` : `[COMPLETED:${stamp}]`;
+}
+
+function isMissingColumnError(error) {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const msg = String(error.message || '');
+  return code === 'PGRST204' || code === '42703' || /Could not find the '.+' column/i.test(msg);
+}
+
 // GET /api/leads/:id/activities - Get lead activities
 router.get('/:id/activities', async (req, res) => {
   const { id } = req.params;
@@ -756,7 +794,7 @@ router.get('/:id/activities', async (req, res) => {
       if (actErr) console.warn('[Activities Query Warning]:', actErr.message);
 
       if (actData && actData.length > 0) {
-        list = actData.map((a) => ({ ...a, description: a.description || a.summary }));
+        list = actData.map(parseActivityRow);
         return res.json({ success: true, data: list });
       }
 
@@ -773,7 +811,9 @@ router.get('/:id/activities', async (req, res) => {
           type: 'lead_created',
           description: `Lead captured via ${(lead.source || 'website').toUpperCase()} - ${lead.requirement || 'Initial Inquiry'}`,
           created_by: lead.captured_by || 'System',
-          created_at: lead.created_at || new Date().toISOString()
+          created_at: lead.created_at || new Date().toISOString(),
+          is_completed: false,
+          completed_at: null,
         });
 
         if (lead.stage && lead.stage !== 'new') {
@@ -783,18 +823,23 @@ router.get('/:id/activities', async (req, res) => {
             type: 'stage_changed',
             description: `Lead stage updated to ${lead.stage.replace(/_/g, ' ').toUpperCase()}`,
             created_by: lead.owner_name || 'System',
-            created_at: lead.created_at || new Date().toISOString()
+            created_at: lead.created_at || new Date().toISOString(),
+            is_completed: false,
+            completed_at: null,
           });
         }
 
         (leadTasks || []).forEach((t) => {
+          const done = ['done', 'completed'].includes(String(t.status || '').toLowerCase());
           list.push({
             id: `act_task_${t.id}`,
             lead_id: lead.id,
             type: 'task',
             description: `Task scheduled: ${t.title} (Priority: ${(t.priority || 'medium').toUpperCase()}, Status: ${(t.status || 'open').toUpperCase()})`,
             created_by: t.assigned_user_name || 'System',
-            created_at: t.created_at || new Date().toISOString()
+            created_at: t.created_at || new Date().toISOString(),
+            is_completed: done,
+            completed_at: done ? (t.completed_at || t.created_at || null) : null,
           });
         });
       }
@@ -813,7 +858,7 @@ router.get('/:id/activities', async (req, res) => {
   const leadObj = (store.leads || []).find((l) => l.id === id);
 
   if (leadActivities.length > 0) {
-    return res.json({ success: true, data: leadActivities });
+    return res.json({ success: true, data: leadActivities.map(parseActivityRow) });
   }
 
   if (leadObj) {
@@ -824,7 +869,9 @@ router.get('/:id/activities', async (req, res) => {
         type: 'lead_created',
         description: `Lead captured via ${(leadObj.source || 'website').toUpperCase()} - ${leadObj.requirement || 'Initial Inquiry'}`,
         created_by: leadObj.captured_by || 'System',
-        created_at: leadObj.created_at || new Date().toISOString()
+        created_at: leadObj.created_at || new Date().toISOString(),
+        is_completed: false,
+        completed_at: null,
       }
     ];
 
@@ -835,19 +882,24 @@ router.get('/:id/activities', async (req, res) => {
         type: 'stage_changed',
         description: `Lead stage updated to ${leadObj.stage.replace(/_/g, ' ').toUpperCase()}`,
         created_by: leadObj.owner_name || 'System',
-        created_at: leadObj.created_at || new Date().toISOString()
+        created_at: leadObj.created_at || new Date().toISOString(),
+        is_completed: false,
+        completed_at: null,
       });
     }
 
     const tasks = (store.tasks || []).filter((t) => t.lead_id === id || (t.related_to_title && t.related_to_title.includes(leadObj.company_name || leadObj.contact_name)));
     tasks.forEach((t) => {
+      const done = ['done', 'completed'].includes(String(t.status || '').toLowerCase());
       autoList.push({
         id: `act_task_${t.id}`,
         lead_id: leadObj.id,
         type: 'task',
         description: `Task scheduled: ${t.title} (Priority: ${(t.priority || 'medium').toUpperCase()}, Status: ${(t.status || 'open').toUpperCase()})`,
         created_by: t.assigned_user_name || 'System',
-        created_at: t.created_at || new Date().toISOString()
+        created_at: t.created_at || new Date().toISOString(),
+        is_completed: done,
+        completed_at: done ? (t.completed_at || t.created_at || null) : null,
       });
     });
 
@@ -857,42 +909,76 @@ router.get('/:id/activities', async (req, res) => {
   return res.json({ success: true, data: [] });
 });
 
+async function insertSupabaseActivity(leadId, { type, description, createdBy, isCompleted, completedAt, occurredAt }) {
+  const { data: lead } = await supabase.from('leads').select('branch_id, branch').eq('id', leadId).maybeSingle();
+  if (!lead) return { notFound: true };
+
+  const stamp = isCompleted ? (completedAt || new Date().toISOString()) : null;
+  const baseBody = createdBy ? `Logged by ${createdBy}` : null;
+  const row = {
+    branch_id: await resolveBranchId(supabase, lead.branch_id || lead.branch),
+    lead_id: leadId,
+    type: normalizeActivityType(type),
+    summary: description || type || 'Activity',
+    body: baseBody,
+    occurred_at: occurredAt || new Date().toISOString(),
+  };
+  if (isCompleted) {
+    row.is_completed = true;
+    row.completed_at = stamp;
+  }
+
+  let { data, error } = await supabase.from('activities').insert([row]).select().single();
+  if (error && isMissingColumnError(error)) {
+    const fallbackRow = { ...row };
+    delete fallbackRow.is_completed;
+    delete fallbackRow.completed_at;
+    fallbackRow.body = withCompletionInBody(baseBody, Boolean(isCompleted), stamp);
+    ({ data, error } = await supabase.from('activities').insert([fallbackRow]).select().single());
+  }
+  if (error) return { error };
+  return { data: parseActivityRow({ ...data, created_by: createdBy || data.created_by }) };
+}
+
 // POST /api/leads/:id/activities - Add lead activity
 router.post('/:id/activities', async (req, res) => {
   const { id } = req.params;
-  const { type, description, created_by } = req.body || {};
+  const { type, description, created_by, is_completed } = req.body || {};
+  const isCompleted = is_completed === true || String(is_completed).toLowerCase() === 'true';
+  const nowIso = new Date().toISOString();
+  const actorName = created_by || (req.user && req.user.id ? await resolveActorName(req.user.id) : '') || 'User';
 
   const newActivity = {
     id: `act_${Date.now()}`,
     lead_id: id,
     type: type || 'note',
     description,
-    created_by: created_by || 'User',
-    created_at: new Date().toISOString()
+    created_by: actorName,
+    created_at: nowIso,
+    is_completed: isCompleted,
+    completed_at: isCompleted ? nowIso : null,
   };
 
   if (supabase) {
     if (!isUUID(id)) return res.status(404).json({ success: false, message: 'Lead not found' });
     try {
-      const { data: lead } = await supabase.from('leads').select('branch_id, branch').eq('id', id).maybeSingle();
-      if (!lead) return res.status(404).json({ success: false, message: 'Lead not found' });
-      const row = {
-        branch_id: await resolveBranchId(supabase, lead.branch_id || lead.branch),
-        lead_id: id,
-        type: normalizeActivityType(type),
-        summary: description || type || 'Activity',
-        body: created_by ? `Logged by ${created_by}` : null,
-        occurred_at: newActivity.created_at,
-      };
-      const { data, error } = await supabase.from('activities').insert([row]).select().single();
-      if (!error && data) {
+      const result = await insertSupabaseActivity(id, {
+        type,
+        description,
+        createdBy: actorName,
+        isCompleted,
+        completedAt: isCompleted ? nowIso : null,
+        occurredAt: nowIso,
+      });
+      if (result.notFound) return res.status(404).json({ success: false, message: 'Lead not found' });
+      if (!result.error && result.data) {
         return res.status(201).json({
           success: true,
           message: 'Activity logged',
-          data: { ...data, description: data.summary, created_by: newActivity.created_by }
+          data: result.data,
         });
       }
-      console.error('[Supabase Activity Insert Error]:', error && error.code, error && error.message);
+      console.error('[Supabase Activity Insert Error]:', result.error && result.error.code, result.error && result.error.message);
       if (!isMockFallbackEnabled()) {
         return res.status(500).json({ success: false, message: 'Failed to log activity' });
       }
@@ -908,26 +994,86 @@ router.post('/:id/activities', async (req, res) => {
   return res.status(201).json({ success: true, message: 'Activity logged', data: newActivity });
 });
 
-// PUT /api/leads/:id/activities/:activityId - Update lead activity
-router.put('/:id/activities/:activityId', async (req, res) => {
+// PUT / PATCH /api/leads/:id/activities/:activityId - Update or mark complete a lead activity
+async function updateLeadActivityHandler(req, res) {
   const { id, activityId } = req.params;
-  const { type, description } = req.body || {};
+  const { type, description, is_completed, created_by } = req.body || {};
+  const hasCompletion = is_completed !== undefined;
+  const completedBool = is_completed === true || String(is_completed).toLowerCase() === 'true';
+  const completedStamp = completedBool ? new Date().toISOString() : null;
 
   if (supabase) {
-    if (!isUUID(id) || !isUUID(activityId)) {
+    if (!isUUID(id)) {
       return res.status(404).json({ success: false, message: 'Activity not found' });
     }
     try {
+      // Synthetic auto-generated activity (e.g. act_intake_<leadId>): persist it as a real row so edits/completion work.
+      if (!isUUID(activityId)) {
+        if (!/^act_(intake|stage|task)_/.test(String(activityId))) {
+          return res.status(404).json({ success: false, message: 'Activity not found' });
+        }
+        const actorName = created_by || (req.user && req.user.id ? await resolveActorName(req.user.id) : '') || 'User';
+        const result = await insertSupabaseActivity(id, {
+          type: type || 'note',
+          description: description || 'Lead activity',
+          createdBy: actorName,
+          isCompleted: hasCompletion ? completedBool : false,
+          completedAt: completedStamp,
+        });
+        if (result.notFound) return res.status(404).json({ success: false, message: 'Lead not found' });
+        if (result.error || !result.data) {
+          console.error('[Supabase Activity Materialize Error]:', result.error && result.error.message);
+          return res.status(500).json({ success: false, message: 'Failed to update activity' });
+        }
+        return res.json({
+          success: true,
+          message: 'Activity updated',
+          data: result.data,
+        });
+      }
+
+      const { data: existing, error: fetchErr } = await supabase
+        .from('activities')
+        .select('*')
+        .eq('id', activityId)
+        .eq('lead_id', id)
+        .maybeSingle();
+      if (fetchErr) {
+        console.error('[Supabase Activity Fetch Error]:', fetchErr.code, fetchErr.message);
+        return res.status(500).json({ success: false, message: 'Failed to update activity' });
+      }
+      if (!existing) return res.status(404).json({ success: false, message: 'Activity not found' });
+
       const updateData = {};
       if (type) updateData.type = normalizeActivityType(type);
-      if (description) updateData.summary = description;
-      const { data, error } = await supabase
+      if (description !== undefined && String(description).trim()) updateData.summary = String(description).trim();
+      if (hasCompletion) {
+        updateData.is_completed = completedBool;
+        updateData.completed_at = completedStamp;
+      }
+
+      let { data, error } = await supabase
         .from('activities')
         .update(updateData)
         .eq('id', activityId)
         .eq('lead_id', id)
         .select()
         .maybeSingle();
+
+      if (error && hasCompletion && isMissingColumnError(error)) {
+        const fallbackUpdate = { ...updateData };
+        delete fallbackUpdate.is_completed;
+        delete fallbackUpdate.completed_at;
+        fallbackUpdate.body = withCompletionInBody(existing.body, completedBool, completedStamp);
+        ({ data, error } = await supabase
+          .from('activities')
+          .update(fallbackUpdate)
+          .eq('id', activityId)
+          .eq('lead_id', id)
+          .select()
+          .maybeSingle());
+      }
+
       if (error) {
         console.error('[Supabase Activity Update Error]:', error.code, error.message);
         return res.status(500).json({ success: false, message: 'Failed to update activity' });
@@ -936,7 +1082,7 @@ router.put('/:id/activities/:activityId', async (req, res) => {
       return res.json({
         success: true,
         message: 'Activity updated',
-        data: { ...data, description: data.summary || data.description }
+        data: parseActivityRow(data),
       });
     } catch (e) {
       console.error('[Supabase Activity Update Error]:', e.message);
@@ -948,8 +1094,15 @@ router.put('/:id/activities/:activityId', async (req, res) => {
   if (!act) return res.status(404).json({ success: false, message: 'Activity not found' });
   if (type) act.type = type;
   if (description) act.description = description;
-  return res.json({ success: true, message: 'Activity updated', data: act });
-});
+  if (hasCompletion) {
+    act.is_completed = completedBool;
+    act.completed_at = completedStamp;
+  }
+  return res.json({ success: true, message: 'Activity updated', data: parseActivityRow(act) });
+}
+
+router.put('/:id/activities/:activityId', updateLeadActivityHandler);
+router.patch('/:id/activities/:activityId', updateLeadActivityHandler);
 
 // DELETE /api/leads/:id/activities/:activityId - Delete lead activity
 router.delete('/:id/activities/:activityId', async (req, res) => {
