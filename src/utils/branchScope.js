@@ -1,22 +1,22 @@
 // Branch comparison and filter values tolerant of the many spellings stored in leads/customers.
 const BRANCH_GROUPS = {
   dubai: [
-    'DXB', 'Dubai', 'InfoCare System Dubai', 'Dubai HQ Office',
-    'Infocare Surveillance Systems LLC — Dubai', 'Infocare Surveillance Systems LLC Dubai', 'INFOCARE DXB',
+    'DXB', 'Dubai', 'InfoCare DXB', 'INFOCARE DXB', 'InfoCare System Dubai', 'Dubai HQ Office',
+    'Infocare Surveillance Systems LLC — Dubai', 'Infocare Surveillance Systems LLC Dubai',
   ],
   rak: [
-    'RAK', 'Ras Al Khaimah', 'Ras Al-Khaimah',
-    'Infocare Surveillance Systems LLC — RAK', 'INFOCARE RAK',
+    'RAK', 'Ras Al Khaimah', 'Ras Al-Khaimah', 'InfoCare RAK', 'INFOCARE RAK',
+    'Infocare Surveillance Systems LLC — RAK',
   ],
   sharjah: [
-    'SHJ', 'Sharjah', 'InfoCare Systems Sharjah',
-    'FZC', 'Infocare Systems FZC', 'INFOCARE FZC',
+    'SHJ', 'Sharjah', 'INFOCARE SHJ', 'InfoCare Systems Sharjah',
+    'FZC', 'InfoCare FZC', 'INFOCARE FZC', 'Infocare Systems FZC',
   ],
   kerala: [
-    'KER', 'Kerala', 'Kochi', 'Infocare Back Office — Kerala',
+    'KER', 'Kerala', 'Kochi', 'INFOCARE KER', 'InfoCare Kerala', 'Infocare Back Office — Kerala',
   ],
   iraq: [
-    'IRQ', 'Iraq', 'Baghdad', 'InfoCare System Iraq',
+    'IRQ', 'Iraq', 'Baghdad', 'INFOCARE IRQ', 'InfoCare Iraq', 'InfoCare System Iraq',
   ],
 };
 
@@ -41,9 +41,12 @@ function branchKey(name) {
 /** Returns all known DB string spellings for a branch query, or null for "All"/empty. */
 function branchFilterValues(branch) {
   if (!branch || String(branch).trim().toLowerCase() === 'all') return null;
-  const k = branchKey(branch);
-  if (BRANCH_GROUPS[k]) return BRANCH_GROUPS[k];
-  return [String(branch).trim()];
+  const raw = String(branch).trim();
+  const k = branchKey(raw);
+  if (BRANCH_GROUPS[k]) {
+    return BRANCH_GROUPS[k].includes(raw) ? [...BRANCH_GROUPS[k]] : [...BRANCH_GROUPS[k], raw];
+  }
+  return [raw];
 }
 
 const sameBranch = (a, b) => !!branchKey(a) && branchKey(a) === branchKey(b);

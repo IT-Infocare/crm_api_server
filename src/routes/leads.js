@@ -9,7 +9,7 @@ const { validateLeadSchedule } = require('../utils/validators');
 const { createLimiter } = require('../utils/passwordReset');
 const attachmentRoutes = require('./attachments');
 const {
-  isUUID, resolveBranchId, normalizeLeadSource, normalizeLeadStage, normalizeActivityType,
+  isUUID, getBranches, resolveBranchId, normalizeLeadSource, normalizeLeadStage, normalizeActivityType,
   sanitizePostgrestValue, isMockFallbackEnabled,
 } = require('../utils/normalize');
 const { sameBranch, branchFilterValues } = require('../utils/branchScope');
@@ -47,10 +47,22 @@ router.get('/', async (req, res) => {
       let query = supabase.from('leads').select('*', { count: 'exact' });
       const branchFilters = branchFilterValues(branch);
       if (branchFilters) {
-        if (branchFilters.length > 1) {
-          query = query.in('branch', branchFilters);
+        // Also include exact spellings from public.branches (code, name, short_name, city)
+        // so custom or newly added branch labels always match saved leads.
+        const allBranches = await getBranches(supabase);
+        const expanded = new Set(branchFilters);
+        for (const b of allBranches) {
+          if ([b.code, b.name, b.short_name, b.city].some((v) => v && sameBranch(v, branch))) {
+            for (const v of [b.code, b.name, b.short_name, b.city]) {
+              if (v && String(v).trim()) expanded.add(String(v).trim());
+            }
+          }
+        }
+        const values = [...expanded];
+        if (values.length > 1) {
+          query = query.in('branch', values);
         } else {
-          const safeBranch = sanitizePostgrestValue(branchFilters[0]);
+          const safeBranch = sanitizePostgrestValue(values[0]);
           if (safeBranch) query = query.ilike('branch', `%${safeBranch}%`);
         }
       }
