@@ -3,7 +3,7 @@ const router = express.Router();
 const store = require('../models/mockStore');
 const { supabase } = require('../config/db');
 const { branchFilterValues, sameBranch } = require('../utils/branchScope');
-const { resolveBranchId, isMockFallbackEnabled } = require('../utils/normalize');
+const { resolveBranchId, getBranches, isMockFallbackEnabled } = require('../utils/normalize');
 
 const isBranchSales = (req) => req.user && req.user.role === 'branch_sales';
 
@@ -223,17 +223,101 @@ router.get('/leads-by-source', async (req, res) => {
   return res.json({ success: true, data: sourcesMap });
 });
 
-// GET /api/dashboard/follow-ups?tz_offset_minutes=240&limit=100
+const normText = (v) => String(v || '').trim().toLowerCase();
+
+async function resolveUserIdentity(req) {
+  const userId = req.user && req.user.id ? String(req.user.id) : null;
+  const names = new Set();
+  if (!userId) return { id: null, names };
+
+  if (supabase) {
+    try {
+      const { data } = await supabase
+        .from('users')
+        .select('id, name, username, email')
+        .eq('id', userId)
+        .maybeSingle();
+      if (data) {
+        for (const v of [data.name, data.username, data.email]) {
+          if (normText(v)) names.add(normText(v));
+        }
+      }
+    } catch (_) { /* non-fatal */ }
+  } else {
+    const u = (store.users || []).find((x) => String(x.id) === userId);
+    if (u) {
+      for (const v of [u.name, u.username, u.email]) {
+        if (normText(v)) names.add(normText(v));
+      }
+    }
+  }
+  return { id: userId, names };
+}
+
+function taskBelongsToUser(t, identity) {
+  if (!identity.id) return false;
+  const assigneeId = t.assignee_id || t.assigned_user_id;
+  if (assigneeId) return String(assigneeId) === identity.id;
+  if (normText(t.assigned_user_name) && identity.names.has(normText(t.assigned_user_name))) {
+    return true;
+  }
+  if (t.created_by && String(t.created_by) === identity.id) return true;
+  return false;
+}
+
+function leadBelongsToUser(l, identity) {
+  if (!identity.id) return false;
+  if (l.owner_id) return String(l.owner_id) === identity.id;
+
+  const ownerName = normText(l.owner_name);
+  if (ownerName && ownerName !== 'unassigned') {
+    return identity.names.has(ownerName);
+  }
+
+  if (l.captured_by_user_id || l.created_by) {
+    return String(l.captured_by_user_id || '') === identity.id
+      || String(l.created_by || '') === identity.id;
+  }
+
+  const capturedBy = normText(l.captured_by);
+  if (capturedBy && identity.names.has(capturedBy)) return true;
+  return false;
+}
+
+async function expandBranchFilters(branch) {
+  const base = branchFilterValues(branch);
+  if (!base) return null;
+  if (!supabase) return base;
+  const expanded = new Set(base);
+  try {
+    const allBranches = await getBranches(supabase);
+    for (const b of allBranches) {
+      if ([b.code, b.name, b.short_name, b.city].some((v) => v && sameBranch(v, branch))) {
+        for (const v of [b.code, b.name, b.short_name, b.city]) {
+          if (v && String(v).trim()) expanded.add(String(v).trim());
+        }
+      }
+    }
+  } catch (_) { /* non-fatal */ }
+  return [...expanded];
+}
+
+// GET /api/dashboard/follow-ups?tz_offset_minutes=240&limit=100&mine=true
 // Buckets open tasks (tasks.due_at) and lead follow-ups (leads.next_follow_up_at)
-// into overdue / today / upcoming, based on the caller's day (default UTC+4).
+// into overdue / today / upcoming, based on the caller's day (default UTC+4),
+// sorted in ascending date & time order.
 router.get('/follow-ups', async (req, res) => {
   const { branch } = req.query;
-  const branchFilters = branchFilterValues(branch);
+  const mineOnly = ['true', '1', 'yes'].includes(normText(req.query.mine))
+    || normText(req.query.scope) === 'mine';
+  const branchFilters = await expandBranchFilters(branch);
   let tz = parseInt(req.query.tz_offset_minutes, 10);
   if (isNaN(tz) || tz < -840 || tz > 840) tz = 240;
   let limit = parseInt(req.query.limit, 10);
   if (isNaN(limit) || limit < 1) limit = 100;
   limit = Math.min(limit, 500);
+
+  const identity = mineOnly ? await resolveUserIdentity(req) : null;
 
   const now = new Date();
   const local = new Date(now.getTime() + tz * 60000);
@@ -242,45 +326,86 @@ router.get('/follow-ups', async (req, res) => {
 
   const items = [];
   const taskItem = (t) => ({
-    kind: 'task', id: t.id, title: t.title, due_at: t.due_at || t.due_date || t.scheduled_at,
-    type: t.task_type ? String(t.task_type).toLowerCase() : null, status: t.status,
-    lead_id: t.lead_id || null, assignee_id: t.assignee_id || t.assigned_user_id || null,
+    kind: 'task',
+    id: t.id,
+    title: t.title,
+    due_at: t.due_at || t.due_date || t.scheduled_at,
+    type: t.task_type ? String(t.task_type).toLowerCase() : null,
+    status: t.status || null,
+    priority: t.priority || null,
+    lead_id: t.lead_id || null,
+    contact_name: t.contact_name || null,
+    company_name: t.related_to_title || null,
+    phone: t.phone || null,
+    requirement: t.description || t.subtitle || null,
+    branch: t.branch || t.location || null,
+    assignee_id: t.assignee_id || t.assigned_user_id || null,
+    owner_name: t.assigned_user_name || null,
   });
   const leadItem = (l) => ({
-    kind: 'lead', id: l.id, title: l.title || l.contact_name || l.company_name,
-    due_at: l.next_follow_up_at, type: l.next_follow_up_type || null, status: l.status,
-    lead_id: l.id, contact_name: l.contact_name || null, company_name: l.company_name || null,
+    kind: 'lead',
+    id: l.id,
+    title: l.company_name || l.contact_name || l.title || 'Lead',
+    due_at: l.next_follow_up_at,
+    type: l.next_follow_up_type || null,
+    status: l.status || null,
+    stage: l.stage || null,
+    lead_id: l.id,
+    contact_name: l.contact_name || null,
+    company_name: l.company_name || null,
+    phone: l.phone || l.whatsapp_number || null,
+    requirement: l.requirement || l.notes || l.ai_summary || null,
+    branch: l.branch || null,
+    owner_id: l.owner_id || l.captured_by_user_id || l.created_by || null,
+    owner_name: l.owner_name || l.captured_by || null,
   });
+
+  const isActiveLead = (l) => {
+    const status = normText(l.status);
+    const stage = normText(l.stage);
+    return !['converted', 'disqualified'].includes(status)
+      && !['lost', 'closed_lost'].includes(stage);
+  };
 
   if (supabase) {
     try {
       const branchId = branchFilters ? await resolveBranchId(supabase, branch) : null;
-      let tQuery = supabase.from('tasks').select('*').eq('status', 'open').order('due_at', { ascending: true }).limit(limit);
+      // Fetch a slightly wider batch when filtering in-memory for a single user so we don't miss items.
+      const queryLimit = mineOnly ? Math.min(limit * 3, 500) : limit;
+
+      let tQuery = supabase.from('tasks').select('*').in('status', ['open', 'pending']).order('due_at', { ascending: true }).limit(queryLimit);
       if (branchId) tQuery = tQuery.eq('branch_id', branchId);
       const { data: tasks, error: tErr } = await tQuery;
       if (tErr) console.warn('[Follow-ups Tasks Warning]:', tErr.message);
-      (tasks || []).forEach((t) => items.push(taskItem(t)));
+      (tasks || [])
+        .filter((t) => !mineOnly || taskBelongsToUser(t, identity))
+        .forEach((t) => items.push(taskItem(t)));
 
       let lQuery = supabase.from('leads').select('*')
         .not('next_follow_up_at', 'is', null)
-        .not('status', 'in', '(converted,disqualified)')
         .order('next_follow_up_at', { ascending: true })
-        .limit(limit);
+        .limit(queryLimit);
       if (branchFilters) lQuery = lQuery.in('branch', branchFilters);
       const { data: leads, error: lErr } = await lQuery;
       if (lErr) console.warn('[Follow-ups Leads Warning]:', lErr.message);
-      (leads || []).forEach((l) => items.push(leadItem(l)));
+      (leads || [])
+        .filter(isActiveLead)
+        .filter((l) => !mineOnly || leadBelongsToUser(l, identity))
+        .forEach((l) => items.push(leadItem(l)));
     } catch (e) {
       console.warn('[Follow-ups Warning]:', e.message);
     }
   } else {
     (store.tasks || [])
-      .filter((t) => ['pending', 'open'].includes(String(t.status).toLowerCase()))
+      .filter((t) => ['pending', 'open'].includes(normText(t.status)))
       .filter((t) => !branchFilters || sameBranch(t.branch || t.location, branch))
+      .filter((t) => !mineOnly || taskBelongsToUser(t, identity))
       .forEach((t) => items.push(taskItem(t)));
     (store.leads || [])
       .filter((l) => l.next_follow_up_at)
+      .filter(isActiveLead)
       .filter((l) => !branchFilters || sameBranch(l.branch, branch))
+      .filter((l) => !mineOnly || leadBelongsToUser(l, identity))
       .forEach((l) => items.push(leadItem(l)));
   }
 
@@ -292,7 +417,10 @@ router.get('/follow-ups', async (req, res) => {
     else if (d < endOfDay) out.today.push(it);
     else out.upcoming.push(it);
   }
-  for (const k of Object.keys(out)) out[k].sort((a, b) => new Date(a.due_at) - new Date(b.due_at));
+  for (const k of Object.keys(out)) {
+    out[k].sort((a, b) => new Date(a.due_at) - new Date(b.due_at));
+    if (out[k].length > limit) out[k] = out[k].slice(0, limit);
+  }
 
   return res.json({
     success: true,

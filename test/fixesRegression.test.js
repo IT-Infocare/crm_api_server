@@ -331,3 +331,90 @@ test('P1/P2: tasks branch scoping, status normalization, dashboard excludes done
   assert.strictEqual(delLead.status, 200);
   assert.ok(removedStoragePaths.includes(`lead/${LEAD_DXB}/spec.pdf`));
 });
+
+test('dashboard follow-ups: mine=true scopes per user and sorts today/upcoming/overdue ascending with full details', async () => {
+  const admin = await login('admin', 'pw-admin-123');
+  const sales = await login('sales_dxb', 'pw-sales-123');
+
+  const now = new Date();
+  const tzOffsetMin = 240; // UTC+4
+  const localNow = new Date(now.getTime() + tzOffsetMin * 60000);
+  const startOfLocalDay = new Date(
+    Date.UTC(localNow.getUTCFullYear(), localNow.getUTCMonth(), localNow.getUTCDate()) - tzOffsetMin * 60000
+  );
+  const todayEarly = new Date(startOfLocalDay.getTime() + 9 * 3600000).toISOString();
+  const todayLate = new Date(startOfLocalDay.getTime() + 16 * 3600000).toISOString();
+  const tomorrow = new Date(startOfLocalDay.getTime() + 34 * 3600000).toISOString();
+  const yesterday = new Date(startOfLocalDay.getTime() - 12 * 3600000).toISOString();
+
+  tables.leads.push(
+    {
+      id: 'f9000000-0000-4000-a000-000000000001',
+      branch_id: B_DXB, branch: 'Dubai',
+      company_name: 'Late Today Co', contact_name: 'Mr Late', phone: '+971501111111',
+      requirement: 'CCTV upgrade', owner_id: SALES_DXB_ID, owner_name: 'Dubai Sales',
+      status: null, stage: 'new',
+      next_follow_up_at: todayLate, next_follow_up_type: 'call',
+    },
+    {
+      id: 'f9000000-0000-4000-a000-000000000002',
+      branch_id: B_DXB, branch: 'Dubai',
+      company_name: 'Early Today Co', contact_name: 'Ms Early', phone: '+971502222222',
+      requirement: 'Access control', owner_id: null, owner_name: 'Dubai Sales',
+      status: 'new', stage: 'qualified',
+      next_follow_up_at: todayEarly, next_follow_up_type: 'visit',
+    },
+    {
+      id: 'f9000000-0000-4000-a000-000000000003',
+      branch_id: B_DXB, branch: 'Dubai',
+      company_name: 'Tomorrow Co', contact_name: 'Mr Next', phone: '+971503333333',
+      requirement: 'SIRA renewal', owner_id: SALES_DXB_ID, owner_name: 'Dubai Sales',
+      status: 'new', stage: 'proposal',
+      next_follow_up_at: tomorrow, next_follow_up_type: 'call',
+    },
+    {
+      id: 'f9000000-0000-4000-a000-000000000004',
+      branch_id: B_DXB, branch: 'Dubai',
+      company_name: 'Admin Only Co', contact_name: 'Boss Client', phone: '+971504444444',
+      requirement: 'Enterprise BMS', owner_id: ADMIN_ID, owner_name: 'Admin',
+      status: 'new', stage: 'new',
+      next_follow_up_at: todayEarly, next_follow_up_type: 'visit',
+    },
+    {
+      id: 'f9000000-0000-4000-a000-000000000005',
+      branch_id: B_DXB, branch: 'Dubai',
+      company_name: 'Overdue Co', contact_name: 'Mr Past', phone: '+971505555555',
+      requirement: 'Follow up quote', owner_id: SALES_DXB_ID, owner_name: 'Dubai Sales',
+      status: 'new', stage: 'new',
+      next_follow_up_at: yesterday, next_follow_up_type: 'call',
+    },
+    {
+      id: 'f9000000-0000-4000-a000-000000000006',
+      branch_id: B_DXB, branch: 'Dubai',
+      company_name: 'Converted Co', contact_name: 'Done Client',
+      owner_id: SALES_DXB_ID, status: 'converted', stage: 'won',
+      next_follow_up_at: todayEarly, next_follow_up_type: 'call',
+    }
+  );
+
+  // Sales user with mine=true gets only their own active leads (not Admin's, not Converted)
+  const salesRes = await call('GET', `/dashboard/follow-ups?mine=true&tz_offset_minutes=${tzOffsetMin}`, { token: sales });
+  assert.strictEqual(salesRes.status, 200);
+  const sData = salesRes.json.data;
+  assert.strictEqual(sData.today.length, 2);
+  // Ascending order: Early Today Co before Late Today Co
+  assert.strictEqual(sData.today[0].company_name, 'Early Today Co');
+  assert.strictEqual(sData.today[0].phone, '+971502222222');
+  assert.strictEqual(sData.today[0].requirement, 'Access control');
+  assert.strictEqual(sData.today[1].company_name, 'Late Today Co');
+  assert.strictEqual(sData.upcoming.length, 1);
+  assert.strictEqual(sData.upcoming[0].company_name, 'Tomorrow Co');
+  assert.strictEqual(sData.overdue.length, 1);
+  assert.strictEqual(sData.overdue[0].company_name, 'Overdue Co');
+
+  // Admin with mine=true gets only Admin's own follow-up
+  const adminRes = await call('GET', `/dashboard/follow-ups?mine=true&tz_offset_minutes=${tzOffsetMin}`, { token: admin });
+  assert.strictEqual(adminRes.status, 200);
+  assert.strictEqual(adminRes.json.data.today.length, 1);
+  assert.strictEqual(adminRes.json.data.today[0].company_name, 'Admin Only Co');
+});
