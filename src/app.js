@@ -73,7 +73,7 @@ app.use(prefix + '/auth', authRoutes);
 app.use(prefix + '/users', requireRoleForWrites('admin'), userRoutes);
 app.use(prefix + '/companies', adminMgmt, companyRoutes);
 app.use(prefix + '/branches', adminMgmt, branchRoutes);
-app.use(prefix + '/industries', adminMgmt, industryRoutes);
+app.use(prefix + '/industries', industryRoutes);
 app.use(prefix + '/designations', designationRoutes);
 app.use(prefix + '/settings/branches', adminMgmt, branchRoutes);
 app.use(prefix + '/leads', leadRoutes);

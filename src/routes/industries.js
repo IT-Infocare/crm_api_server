@@ -4,6 +4,10 @@ const { randomUUID } = require('crypto');
 const store = require('../models/mockStore');
 const { supabase } = require('../config/db');
 const { isMockFallbackEnabled } = require('../utils/normalize');
+const { requireRole } = require('../middleware/auth');
+
+const canCreate = requireRole('admin', 'management', 'branch_sales', 'kerala_back_office');
+const adminMgmt = requireRole('admin', 'management');
 
 if (!store.industries) store.industries = [];
 
@@ -16,6 +20,9 @@ const clean = (payload) => {
 };
 
 const fail = (res, error, fallback) => {
+  if (error) {
+    console.error('[Supabase Industries Error]:', error.code, error.message, error.details || '');
+  }
   if (error && error.code === '23505') {
     return res.status(409).json({ success: false, message: 'An industry with this code already exists' });
   }
@@ -36,7 +43,7 @@ router.get('/', async (req, res) => {
 });
 
 // POST /api/industries
-router.post('/', async (req, res) => {
+router.post('/', canCreate, async (req, res) => {
   const row = clean(req.body || {});
   if (!row.code || !row.name) {
     return res.status(400).json({ success: false, message: 'Industry code and name are required' });
@@ -44,7 +51,21 @@ router.post('/', async (req, res) => {
   if (row.is_active === undefined) row.is_active = true;
 
   if (supabase) {
-    const { data, error } = await supabase.from('industries').insert([row]).select().single();
+    const insertRow = { id: randomUUID(), ...row };
+    let { data, error } = await supabase.from('industries').insert([insertRow]).select().single();
+    let retries = 4;
+    while (error && error.code === 'PGRST204' && retries > 0) {
+      retries--;
+      const match = /Could not find the '(.+?)' column/.exec(error.message || '');
+      if (match && match[1]) {
+        delete insertRow[match[1]];
+        const retry = await supabase.from('industries').insert([insertRow]).select().single();
+        data = retry.data;
+        error = retry.error;
+      } else {
+        break;
+      }
+    }
     if (error) return fail(res, error, 'Failed to create industry');
     return res.status(201).json({ success: true, message: 'Industry created successfully', data });
   }
@@ -58,7 +79,7 @@ router.post('/', async (req, res) => {
 });
 
 // PUT /api/industries/:id
-router.put('/:id', async (req, res) => {
+router.put('/:id', adminMgmt, async (req, res) => {
   const { id } = req.params;
   const row = clean(req.body || {});
   if (row.code === '' || row.name === '') {
@@ -84,7 +105,7 @@ router.put('/:id', async (req, res) => {
 });
 
 // DELETE /api/industries/:id
-router.delete('/:id', async (req, res) => {
+router.delete('/:id', adminMgmt, async (req, res) => {
   const { id } = req.params;
 
   if (supabase) {

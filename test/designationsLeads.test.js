@@ -151,6 +151,28 @@ test('designations: branch_sales can create (with validation & dedup) but cannot
   assert.strictEqual(deleted.status, 200);
 });
 
+test('industries: branch_sales can create, viewer blocked, only admin/management can update/delete', async () => {
+  const viewer = await login('view', 'pw-view');
+  assert.strictEqual((await call('POST', '/industries', { token: viewer, body: { code: 'MED', name: 'Medical' } })).status, 403);
+
+  const sales = await login('sales', 'pw-sales');
+  const created = await call('POST', '/industries', {
+    token: sales,
+    body: { code: 'hosp', name: 'Hospitality', is_active: true },
+  });
+  assert.strictEqual(created.status, 201);
+  assert.strictEqual(created.json.data.code, 'HOSP');
+  assert.strictEqual(created.json.data.name, 'Hospitality');
+
+  const id = created.json.data.id;
+  assert.strictEqual((await call('PUT', `/industries/${id}`, { token: sales, body: { name: 'Hotels' } })).status, 403);
+  assert.strictEqual((await call('DELETE', `/industries/${id}`, { token: sales })).status, 403);
+
+  const admin = await login('admin', 'pw-admin');
+  assert.strictEqual((await call('PUT', `/industries/${id}`, { token: admin, body: { name: 'Hotels & Resorts' } })).status, 200);
+  assert.strictEqual((await call('DELETE', `/industries/${id}`, { token: admin })).status, 200);
+});
+
 test('leads: persists and updates designation, secondary contact fields, and BNI Reference source', async () => {
   assert.strictEqual(normalizeLeadSource('BNI Reference'), 'bni_reference');
   assert.strictEqual(normalizeLeadSource('bni_reference'), 'bni_reference');
