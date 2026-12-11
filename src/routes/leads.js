@@ -222,9 +222,10 @@ function deriveStatusFromStage(stage) {
 async function findOrCreateCustomerForLead(payload) {
   const phone = String(payload.phone || '').trim();
   const email = String(payload.email || '').trim();
+  const companyName = String(payload.company_name || '').trim();
 
   if (supabase) {
-    // Reuse an existing customer matching phone or email to avoid duplicates.
+    // Reuse an existing customer matching phone, email, or company name to avoid duplicates.
     try {
       if (phone) {
         const { data: existing } = await supabase.from('customers').select('id').eq('phone', phone).limit(1);
@@ -234,13 +235,17 @@ async function findOrCreateCustomerForLead(payload) {
         const { data: existing } = await supabase.from('customers').select('id').ilike('email', email).limit(1);
         if (existing && existing.length > 0) return existing[0].id;
       }
+      if (!phone && !email && companyName) {
+        const { data: existing } = await supabase.from('customers').select('id').ilike('company_name', companyName).limit(1);
+        if (existing && existing.length > 0) return existing[0].id;
+      }
     } catch (_) {}
   }
 
   const newCust = {
     id: randomUUID(),
-    name: payload.contact_name || payload.name || 'New Customer',
-    company_name: payload.company_name || '',
+    name: payload.contact_name || payload.name || companyName || 'New Customer',
+    company_name: companyName,
     email,
     phone,
     whatsapp_number: payload.whatsapp_number || phone,
@@ -255,7 +260,23 @@ async function findOrCreateCustomerForLead(payload) {
 
   if (supabase) {
     try {
-      const { data: custData, error: custErr } = await supabase.from('customers').insert([newCust]).select().single();
+      let sanitizedCust = { ...newCust };
+      let { data: custData, error: custErr } = await supabase.from('customers').insert([sanitizedCust]).select().single();
+      let retries = 8;
+      while (custErr && retries > 0) {
+        retries--;
+        if (custErr.code === 'PGRST204') {
+          const match = /Could not find the '(.+?)' column/.exec(custErr.message || '');
+          if (match && match[1]) {
+            delete sanitizedCust[match[1]];
+            const retry = await supabase.from('customers').insert([sanitizedCust]).select().single();
+            custData = retry.data;
+            custErr = retry.error;
+            continue;
+          }
+        }
+        break;
+      }
       if (!custErr && custData) return custData.id;
       if (custErr) console.warn('[Supabase Auto-Customer Insert Warning]:', custErr.code, custErr.message);
     } catch (e) {
@@ -268,15 +289,24 @@ async function findOrCreateCustomerForLead(payload) {
   return newCust.id;
 }
 
+async function resolveActorName(userId) {
+  if (!supabase || !userId) return '';
+  try {
+    const { data } = await supabase.from('users').select('name, username').eq('id', userId).maybeSingle();
+    if (data) return String(data.name || data.username || '').trim();
+  } catch (_) {}
+  return '';
+}
+
 // POST /api/leads - Create new lead
 router.post('/', async (req, res) => {
   const payload = { ...(req.body || {}) };
   const schedule = validateLeadSchedule(payload);
   if (schedule.error) return res.status(400).json({ success: false, message: schedule.error });
 
-  // Auto-link or create customer when customer_id is not supplied
-  let customerId = payload.customer_id;
-  if (!customerId && (payload.create_customer || payload.company_name || payload.contact_name)) {
+  // Step 1: Always save / resolve the customer first, then link its ID to customer_id & company_id.
+  let customerId = isUUID(payload.customer_id) ? payload.customer_id : null;
+  if (!customerId && (payload.create_customer !== false || payload.company_name || payload.contact_name || payload.phone || payload.email)) {
     customerId = await findOrCreateCustomerForLead(payload);
   }
 
@@ -308,6 +338,7 @@ router.post('/', async (req, res) => {
   }
 
   const userId = req.user && req.user.id ? String(req.user.id) : null;
+  const actorName = (!payload.captured_by || !payload.owner_name) ? await resolveActorName(userId) : '';
   const newLead = {
     id: leadId,
     title: leadTitle,
@@ -327,10 +358,10 @@ router.post('/', async (req, res) => {
     source: normalizeLeadSource(payload.source),
     source_detail: payload.source_detail || (payload.source && normalizeLeadSource(payload.source) !== payload.source ? payload.source : ''),
     campaign: payload.campaign || '',
-    captured_by: payload.captured_by || '',
+    captured_by: payload.captured_by || actorName || '',
     captured_by_user_id: userId || undefined,
     created_by: isUUID(userId) ? userId : undefined,
-    owner_name: payload.owner_name || '',
+    owner_name: payload.owner_name || actorName || '',
     branch: payload.branch || 'Dubai',
     estimated_value: parseFloat(payload.estimated_value) || 0,
     product_interest: payload.product_interest || '',
@@ -347,8 +378,12 @@ router.post('/', async (req, res) => {
   if (schedule.values.next_follow_up_at) newLead.next_follow_up_at = schedule.values.next_follow_up_at;
   if (schedule.values.next_follow_up_type) newLead.next_follow_up_type = schedule.values.next_follow_up_type;
 
-  if (isUUID(customerId)) newLead.customer_id = customerId;
-  if (isUUID(payload.owner_id)) newLead.owner_id = payload.owner_id;
+  if (isUUID(customerId)) {
+    newLead.customer_id = customerId;
+    newLead.company_id = customerId;
+  }
+  const resolvedOwnerId = isUUID(payload.owner_id) ? payload.owner_id : (isUUID(userId) ? userId : null);
+  if (resolvedOwnerId) newLead.owner_id = resolvedOwnerId;
   if (isUUID(payload.branch_id)) newLead.branch_id = payload.branch_id;
   if (isUUID(payload.industry_id)) newLead.industry_id = payload.industry_id;
 
@@ -357,17 +392,26 @@ router.post('/', async (req, res) => {
     if (validBranchId) newLead.branch_id = validBranchId;
 
     if (newLead.owner_id) {
-      const { data: pCheck } = await supabase.from('profiles').select('id').eq('id', newLead.owner_id).maybeSingle();
-      if (!pCheck || !pCheck.id) delete newLead.owner_id;
+      const { data: uCheck } = await supabase.from('users').select('id').eq('id', newLead.owner_id).maybeSingle();
+      if (!uCheck || !uCheck.id) {
+        const { data: pCheck } = await supabase.from('profiles').select('id').eq('id', newLead.owner_id).maybeSingle();
+        if (!pCheck || !pCheck.id) delete newLead.owner_id;
+      }
     }
 
     if (newLead.customer_id) {
       const { data: cCheck } = await supabase.from('customers').select('id').eq('id', newLead.customer_id).maybeSingle();
-      if (!cCheck || !cCheck.id) delete newLead.customer_id;
+      if (!cCheck || !cCheck.id) {
+        delete newLead.customer_id;
+        delete newLead.company_id;
+      } else {
+        newLead.company_id = cCheck.id;
+      }
     }
 
     let sanitized = { ...newLead };
     if (!sanitized.customer_id) delete sanitized.customer_id;
+    if (!sanitized.company_id) delete sanitized.company_id;
     if (!sanitized.owner_id) delete sanitized.owner_id;
 
     if (!sanitized.product_interest || sanitized.product_interest === '') {
@@ -506,6 +550,37 @@ router.put('/:id', async (req, res) => {
     if (update.branch_id || update.branch) {
       update.branch_id = await resolveBranchId(supabase, update.branch_id || update.branch);
     }
+
+    // Keep customer_id, company_id, captured_by_user_id, created_by, and owner_id populated on edits too.
+    if (isUUID(update.customer_id)) {
+      update.company_id = update.customer_id;
+    } else if (isUUID(id)) {
+      const { data: existingLead } = await supabase
+        .from('leads')
+        .select('customer_id, company_id, captured_by_user_id, created_by, owner_id, contact_name, company_name, phone, email, branch')
+        .eq('id', id)
+        .maybeSingle();
+      if (existingLead) {
+        let linkedCustomerId = existingLead.customer_id || existingLead.company_id || null;
+        if (!linkedCustomerId && (payload.contact_name || payload.company_name || payload.phone || existingLead.contact_name || existingLead.company_name)) {
+          linkedCustomerId = await findOrCreateCustomerForLead({
+            ...existingLead,
+            ...payload,
+          });
+        }
+        if (isUUID(linkedCustomerId)) {
+          if (!existingLead.customer_id) update.customer_id = linkedCustomerId;
+          if (!existingLead.company_id) update.company_id = linkedCustomerId;
+        }
+        const actorId = req.user && req.user.id ? String(req.user.id) : null;
+        if (actorId) {
+          if (!existingLead.captured_by_user_id) update.captured_by_user_id = actorId;
+          if (!existingLead.created_by && isUUID(actorId)) update.created_by = actorId;
+          if (!existingLead.owner_id && isUUID(actorId)) update.owner_id = actorId;
+        }
+      }
+    }
+
     const result = await updateRow(supabase, 'leads', id, update);
     if (result.data) return res.json({ success: true, message: 'Lead updated successfully', data: result.data });
     return sendUpdateFailure(res, 'Lead', result);

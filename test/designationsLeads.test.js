@@ -178,11 +178,40 @@ test('leads: persists and updates designation, secondary contact fields, and BNI
   assert.strictEqual(lead.contact_number_2, '+971502222222');
   assert.strictEqual(lead.designation_2, 'Engineer');
   assert.strictEqual(lead.captured_by_user_id, S);
+  assert.strictEqual(lead.created_by, S);
+  assert.strictEqual(lead.owner_id, S);
 
-  // Auto-created customer also receives secondary contact & designation
+  // Customer is saved FIRST, and its ID is stored in both customer_id and company_id
   assert.strictEqual(tables.customers.length, 1);
+  assert.strictEqual(lead.customer_id, tables.customers[0].id);
+  assert.strictEqual(lead.company_id, tables.customers[0].id);
   assert.strictEqual(tables.customers[0].designation, 'Purchase Manager');
   assert.strictEqual(tables.customers[0].contact_name_2, 'Bob');
+
+  // Legacy lead missing customer_id/company_id/created_by/captured_by_user_id/owner_id gets populated on PUT
+  const legacyId = 'e0000000-0000-4000-a000-000000000099';
+  tables.leads.push({
+    id: legacyId,
+    contact_name: 'Legacy Contact',
+    company_name: 'Legacy Co',
+    phone: '+971509999999',
+    branch: 'Dubai',
+    customer_id: null,
+    company_id: null,
+    captured_by_user_id: null,
+    created_by: null,
+    owner_id: null,
+  });
+  const legacyUpdated = await call('PUT', `/leads/${legacyId}`, {
+    token: sales,
+    body: { requirement: 'Updated CCTV scope' },
+  });
+  assert.strictEqual(legacyUpdated.status, 200);
+  assert.ok(legacyUpdated.json.data.customer_id);
+  assert.strictEqual(legacyUpdated.json.data.company_id, legacyUpdated.json.data.customer_id);
+  assert.strictEqual(legacyUpdated.json.data.captured_by_user_id, S);
+  assert.strictEqual(legacyUpdated.json.data.created_by, S);
+  assert.strictEqual(legacyUpdated.json.data.owner_id, S);
 
   const updated = await call('PUT', `/leads/${lead.id}`, {
     token: sales,
