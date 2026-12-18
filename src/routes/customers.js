@@ -5,7 +5,9 @@ const store = require('../models/mockStore');
 const { supabase } = require('../config/db');
 const { updateRow, insertRows, sendUpdateFailure } = require('../utils/dbUpdate');
 const { isUUID, sanitizePostgrestValue, isMockFallbackEnabled } = require('../utils/normalize');
-const { sameBranch, branchFilterValues } = require('../utils/branchScope');
+const {
+  sameBranch, branchFilterValues, resolveScopedWriteBranch, resolveScopedReadBranch, cleanDisplayBranch,
+} = require('../utils/branchScope');
 
 const isBranchSales = (req) => req.user && req.user.role === 'branch_sales';
 
@@ -13,10 +15,12 @@ const isBranchSales = (req) => req.user && req.user.role === 'branch_sales';
 router.use((req, res, next) => {
   if (!isBranchSales(req)) return next();
   if (!req.user.branch) return res.status(403).json({ success: false, message: 'No branch assigned to your account' });
-  if (req.method === 'GET' && req.path === '/') req.query.branch = req.user.branch;
+  if (req.method === 'GET' && req.path === '/') {
+    req.query.branch = resolveScopedReadBranch(req.user.branch, req.query.branch);
+  }
   const writesCustomer = (req.method === 'POST' && req.path === '/') || (req.method === 'PUT' && /^\/[^/]+$/.test(req.path));
   if (writesCustomer && req.body && typeof req.body === 'object') {
-    req.body.branch = req.user.branch;
+    req.body.branch = resolveScopedWriteBranch(req.user.branch, req.body.branch);
   }
   next();
 });
@@ -52,7 +56,12 @@ router.get('/', async (req, res) => {
         query = query.range((pageNum - 1) * limitNum, pageNum * limitNum - 1);
       }
       const { data, error } = await query;
-      if (!error) return res.json({ success: true, data: data || [] });
+      if (!error) {
+        const cleaned = (data || []).map((c) =>
+          String(c.branch || '').includes(',') ? { ...c, branch: cleanDisplayBranch(c.branch, c.branch_id) } : c
+        );
+        return res.json({ success: true, data: cleaned });
+      }
       console.error('Supabase customer query error:', error.message);
       if (!isMockFallbackEnabled()) {
         return res.status(500).json({ success: false, message: 'Failed to load customers' });

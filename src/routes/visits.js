@@ -3,17 +3,19 @@ const router = express.Router();
 const store = require('../models/mockStore');
 const { supabase } = require('../config/db');
 const { isUUID, resolveBranchId, branchNameFor, isMockFallbackEnabled } = require('../utils/normalize');
-const { sameBranch } = require('../utils/branchScope');
+const { sameBranch, resolveScopedWriteBranch, resolveScopedReadBranch } = require('../utils/branchScope');
 
 const isBranchSales = (req) => req.user && req.user.role === 'branch_sales';
 
 router.use((req, res, next) => {
   if (!isBranchSales(req)) return next();
   if (!req.user.branch) return res.status(403).json({ success: false, message: 'No branch assigned to your account' });
-  if (req.method === 'GET' && req.path === '/') req.query.branch = req.user.branch;
+  if (req.method === 'GET' && req.path === '/') {
+    req.query.branch = resolveScopedReadBranch(req.user.branch, req.query.branch);
+  }
   const writesVisit = (req.method === 'POST' && req.path === '/') || (req.method === 'PUT' && /^\/[^/]+$/.test(req.path));
   if (writesVisit && req.body && typeof req.body === 'object') {
-    req.body.branch = req.user.branch;
+    req.body.branch = resolveScopedWriteBranch(req.user.branch, req.body.branch);
     delete req.body.branch_id;
   }
   next();

@@ -12,19 +12,26 @@ const {
   isUUID, getBranches, resolveBranchId, normalizeLeadSource, normalizeLeadStage, normalizeActivityType,
   sanitizePostgrestValue, isMockFallbackEnabled,
 } = require('../utils/normalize');
-const { sameBranch, branchFilterValues } = require('../utils/branchScope');
+const {
+  sameBranch, branchFilterValues, resolveScopedWriteBranch, resolveScopedReadBranch, cleanDisplayBranch,
+} = require('../utils/branchScope');
 
 const BUCKET = process.env.ATTACHMENTS_BUCKET || 'attachments';
 const sendEmailLimiter = createLimiter(20);
 const isBranchSales = (req) => req.user && req.user.role === 'branch_sales';
 
-// branch_sales only see/modify their own branch: list is forced to it, writes are pinned to it.
+// branch_sales only see/modify their assigned branch(es): list is scoped to them, writes must be a single assigned branch.
 router.use((req, res, next) => {
   if (!isBranchSales(req)) return next();
   if (!req.user.branch) return res.status(403).json({ success: false, message: 'No branch assigned to your account' });
-  if (req.method === 'GET' && req.path === '/') req.query.branch = req.user.branch;
+  if (req.method === 'GET' && req.path === '/') {
+    req.query.branch = resolveScopedReadBranch(req.user.branch, req.query.branch);
+  }
   const writesLead = (req.method === 'POST' && req.path === '/') || (req.method === 'PUT' && /^\/[^/]+$/.test(req.path));
-  if (writesLead && req.body && typeof req.body === 'object') { req.body.branch = req.user.branch; delete req.body.branch_id; }
+  if (writesLead && req.body && typeof req.body === 'object') {
+    req.body.branch = resolveScopedWriteBranch(req.user.branch, req.body.branch);
+    delete req.body.branch_id;
+  }
   next();
 });
 
@@ -92,10 +99,15 @@ router.get('/', async (req, res) => {
       const { data, count, error } = await query.range(from, to).order('created_at', { ascending: false });
 
       if (!error && data) {
-        const total = typeof count === 'number' ? count : data.length;
+        const hasMultiBranch = data.some((r) => String(r.branch || '').includes(','));
+        const allBranches = hasMultiBranch ? await getBranches(supabase) : [];
+        const cleaned = hasMultiBranch
+          ? data.map((r) => ({ ...r, branch: cleanDisplayBranch(r.branch, r.branch_id, allBranches) }))
+          : data;
+        const total = typeof count === 'number' ? count : cleaned.length;
         return res.json({
           success: true,
-          data,
+          data: cleaned,
           pagination: {
             page: pageNum,
             limit: limitNum,
@@ -165,6 +177,10 @@ router.get('/:id', async (req, res) => {
         return res.status(500).json({ success: false, message: 'Failed to load lead' });
       }
     } else if (data) {
+      if (String(data.branch || '').includes(',')) {
+        const allBranches = await getBranches(supabase);
+        data.branch = cleanDisplayBranch(data.branch, data.branch_id, allBranches);
+      }
       if ((data.latitude == null || data.longitude == null || !data.location) && isUUID(id)) {
         try {
           const { data: act } = await supabase

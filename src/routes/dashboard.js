@@ -2,16 +2,16 @@ const express = require('express');
 const router = express.Router();
 const store = require('../models/mockStore');
 const { supabase } = require('../config/db');
-const { branchFilterValues, sameBranch } = require('../utils/branchScope');
+const { branchFilterValues, sameBranch, resolveScopedReadBranch } = require('../utils/branchScope');
 const { resolveBranchId, getBranches, isMockFallbackEnabled } = require('../utils/normalize');
 
 const isBranchSales = (req) => req.user && req.user.role === 'branch_sales';
 
-// Force branch_sales to only inspect their own branch's dashboard metrics.
+// Force branch_sales to only inspect their assigned branch(es)' dashboard metrics.
 router.use((req, res, next) => {
   if (!isBranchSales(req)) return next();
   if (!req.user.branch) return res.status(403).json({ success: false, message: 'No branch assigned to your account' });
-  req.query.branch = req.user.branch;
+  req.query.branch = resolveScopedReadBranch(req.user.branch, req.query.branch);
   next();
 });
 

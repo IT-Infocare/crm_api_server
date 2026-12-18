@@ -4,9 +4,11 @@ const store = require('../models/mockStore');
 const { supabase } = require('../config/db');
 const { updateRow, sendUpdateFailure } = require('../utils/dbUpdate');
 const {
-  isUUID, resolveBranchId, branchNameFor, normalizeLeadStage, sanitizePostgrestValue, isMockFallbackEnabled,
+  isUUID, getBranches, resolveBranchId, branchNameFor, normalizeLeadStage, sanitizePostgrestValue, isMockFallbackEnabled,
 } = require('../utils/normalize');
-const { sameBranch, branchFilterValues } = require('../utils/branchScope');
+const {
+  sameBranch, branchFilterValues, resolveScopedWriteBranch, resolveScopedReadBranch, cleanDisplayBranch,
+} = require('../utils/branchScope');
 
 const DEAL_STAGES = ['site_survey', 'quotation_sent', 'negotiation', 'won', 'lost'];
 const isBranchSales = (req) => req.user && req.user.role === 'branch_sales';
@@ -38,9 +40,9 @@ function deriveStatusFromStage(stage) {
 router.use((req, res, next) => {
   if (!isBranchSales(req)) return next();
   if (!req.user.branch) return res.status(403).json({ success: false, message: 'No branch assigned to your account' });
-  if (req.method === 'GET') req.query.branch = req.user.branch;
+  if (req.method === 'GET') req.query.branch = resolveScopedReadBranch(req.user.branch, req.query.branch);
   if (req.method === 'POST' && req.body && typeof req.body === 'object') {
-    req.body.branch = req.user.branch;
+    req.body.branch = resolveScopedWriteBranch(req.user.branch, req.body.branch);
     delete req.body.branch_id;
   }
   next();
@@ -114,7 +116,7 @@ const getDealsHandler = async (req, res) => {
   return res.json({ success: true, data: list });
 };
 
-function leadToPipelineCard(l) {
+function leadToPipelineCard(l, branches = []) {
   return {
     id: l.id,
     lead_id: l.id,
@@ -131,7 +133,7 @@ function leadToPipelineCard(l) {
     stage: l.stage || 'new',
     days_in_stage: 1,
     is_stalled: false,
-    branch: l.branch || 'Dubai',
+    branch: cleanDisplayBranch(l.branch, l.branch_id, branches),
     created_at: l.created_at || new Date().toISOString()
   };
 }
@@ -144,7 +146,7 @@ const getPipelineHandler = async (req, res) => {
     try {
       let query = supabase
         .from('leads')
-        .select('id, company_name, contact_name, requirement, estimated_value, owner_name, source, stage, branch, created_at')
+        .select('id, company_name, contact_name, requirement, estimated_value, owner_name, source, stage, branch, branch_id, created_at')
         .order('created_at', { ascending: false });
 
       const branchFilters = branchFilterValues(branch);
@@ -164,7 +166,10 @@ const getPipelineHandler = async (req, res) => {
 
       const { data: leadsData, error } = await query;
       if (!error) {
-        return res.json({ success: true, data: (leadsData || []).map(leadToPipelineCard) });
+        const rows = leadsData || [];
+        const hasMultiBranch = rows.some((r) => String(r.branch || '').includes(',') || !r.branch);
+        const allBranches = hasMultiBranch ? await getBranches(supabase) : [];
+        return res.json({ success: true, data: rows.map((l) => leadToPipelineCard(l, allBranches)) });
       }
       console.warn('[Pipeline Supabase Error]:', error.message);
       if (!isMockFallbackEnabled()) {

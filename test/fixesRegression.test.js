@@ -450,3 +450,66 @@ test('lead activities completion: supports POST/PUT is_completed and materializi
   assert.strictEqual(postRes.status, 201);
   assert.strictEqual(postRes.json.data.is_completed, true);
 });
+
+test('multi-branch branch_sales: preserves single selected branch on write and cleans legacy comma-separated branch in pipeline', async () => {
+  const MULTI_USER_ID = 'c1000000-0000-4000-a000-000000000099';
+  tables.users.push({
+    id: MULTI_USER_ID,
+    username: 'multi_sales',
+    name: 'Soniya Multi',
+    email: 'soniya@x.ae',
+    password: 'pw-multi-123',
+    role: 'branch_sales',
+    branch: 'Dubai, INFOCARE FZC, INFOCARE DXB, INFOCARE RAK',
+  });
+  const token = await login('multi_sales', 'pw-multi-123');
+
+  // Creating a lead under one of her assigned branches keeps ONLY that single branch
+  const rakLead = await call('POST', '/leads', {
+    token,
+    body: {
+      company_name: 'RAK Packaging LLC',
+      contact_name: 'Haroon',
+      phone: '+971501234567',
+      requirement: 'CCTV',
+      branch: 'INFOCARE RAK',
+    },
+  });
+  assert.strictEqual(rakLead.status, 201);
+  assert.strictEqual(rakLead.json.data.branch, 'INFOCARE RAK');
+  assert.ok(!rakLead.json.data.branch.includes(','));
+
+  // Creating a lead with an unassigned branch falls back to first single branch (never comma list)
+  const fallbackLead = await call('POST', '/leads', {
+    token,
+    body: {
+      company_name: 'Unassigned Test Co',
+      contact_name: 'Test',
+      phone: '+971507654321',
+      requirement: 'Access Control',
+      branch: 'Iraq',
+    },
+  });
+  assert.strictEqual(fallbackLead.status, 201);
+  assert.strictEqual(fallbackLead.json.data.branch, 'Dubai');
+  assert.ok(!fallbackLead.json.data.branch.includes(','));
+
+  // Legacy polluted row in DB returns clean single branch in /api/pipeline
+  tables.leads.push({
+    id: 'f9900000-0000-4000-a000-000000000099',
+    branch_id: B_DXB,
+    branch: 'Dubai, INFOCARE FZC, INFOCARE DXB, INFOCARE RAK',
+    company_name: 'Legacy Polluted Co',
+    contact_name: 'Old Contact',
+    requirement: 'Cameras',
+    owner_name: 'Soniya',
+    status: 'new',
+    stage: 'new',
+    created_at: new Date().toISOString(),
+  });
+  const pipe = await call('GET', '/pipeline', { token });
+  assert.strictEqual(pipe.status, 200);
+  const legacyCard = pipe.json.data.find((d) => d.company_name === 'Legacy Polluted Co');
+  assert.ok(legacyCard);
+  assert.ok(!legacyCard.branch.includes(','), `Expected single branch, got: ${legacyCard.branch}`);
+});
