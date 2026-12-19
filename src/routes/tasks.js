@@ -45,16 +45,88 @@ router.param('id', async (req, res, next, id) => {
   next();
 });
 
+async function enrichTasks(rows) {
+  if (!supabase || !Array.isArray(rows) || rows.length === 0) return rows || [];
+  const leadIds = [...new Set(rows.map((r) => r.lead_id).filter(isUUID))];
+  const userIds = [...new Set(rows.map((r) => r.assignee_id || r.assigned_user_id).filter(isUUID))];
+
+  const leadMap = {};
+  const userMap = {};
+
+  await Promise.all([
+    (async () => {
+      if (leadIds.length === 0) return;
+      try {
+        const { data } = await supabase
+          .from('leads')
+          .select('id, company_name, contact_name')
+          .in('id', leadIds);
+        for (const l of data || []) {
+          leadMap[l.id] = String(l.company_name || '').trim() || String(l.contact_name || '').trim() || '';
+        }
+      } catch (_) {}
+    })(),
+    (async () => {
+      if (userIds.length === 0) return;
+      try {
+        const { data } = await supabase
+          .from('users')
+          .select('id, name, username')
+          .in('id', userIds);
+        for (const u of data || []) {
+          userMap[u.id] = String(u.name || u.username || '').trim();
+        }
+      } catch (_) {}
+      const missing = userIds.filter((id) => !userMap[id]);
+      if (missing.length > 0) {
+        try {
+          const { data } = await supabase
+            .from('profiles')
+            .select('id, full_name, name, email')
+            .in('id', missing);
+          for (const p of data || []) {
+            userMap[p.id] = String(p.full_name || p.name || p.email || '').trim();
+          }
+        } catch (_) {}
+      }
+    })(),
+  ]);
+
+  return rows.map((r) => {
+    const assigneeId = r.assignee_id || r.assigned_user_id || '';
+    return {
+      ...r,
+      related_to_title: r.related_to_title || (r.lead_id && leadMap[r.lead_id]) || null,
+      assigned_user_id: r.assigned_user_id || assigneeId,
+      assigned_user_name: r.assigned_user_name || (assigneeId && userMap[assigneeId]) || 'Unassigned',
+    };
+  });
+}
+
 // GET /api/tasks - List tasks
 router.get('/', async (req, res) => {
   const { status, priority, lead_id, branch, page, limit } = req.query;
 
   if (supabase) {
     try {
+      const stLower = String(status || '').trim().toLowerCase();
+      // Supabase task_status enum supports 'open' | 'done' | 'cancelled' (no 'in_progress').
+      if (stLower === 'in_progress') {
+        return res.json({ success: true, data: [] });
+      }
+
       let query = supabase.from('tasks').select('*').order('due_at', { ascending: true });
-      if (status && status !== 'All') {
-        const mapped = normalizeTaskStatus(status);
-        query = query.eq('status', mapped || status);
+      if (stLower && stLower !== 'all') {
+        if (stLower === 'overdue') {
+          query = query.eq('status', 'open').lt('due_at', new Date().toISOString());
+        } else {
+          const mapped = normalizeTaskStatus(stLower);
+          if (mapped) {
+            query = query.eq('status', mapped);
+          } else {
+            return res.json({ success: true, data: [] });
+          }
+        }
       }
       if (lead_id && isUUID(lead_id)) {
         query = query.eq('lead_id', lead_id);
@@ -75,7 +147,7 @@ router.get('/', async (req, res) => {
         if (priority && priority !== 'All') {
           rows = rows.filter((t) => !t.priority || String(t.priority).toLowerCase() === priority.toLowerCase());
         }
-        return res.json({ success: true, data: rows });
+        return res.json({ success: true, data: await enrichTasks(rows) });
       }
       console.warn('[Supabase Tasks Query Warning]:', error.message);
       if (!isMockFallbackEnabled()) {
@@ -90,7 +162,19 @@ router.get('/', async (req, res) => {
   }
 
   let list = [...store.tasks];
-  if (status && status !== 'All') list = list.filter((t) => (t.status || '').toLowerCase() === status.toLowerCase());
+  const stLower = String(status || '').trim().toLowerCase();
+  if (stLower && stLower !== 'all') {
+    if (stLower === 'overdue') {
+      const now = Date.now();
+      list = list.filter((t) => !['done', 'completed', 'cancelled'].includes(String(t.status || '').toLowerCase()) && new Date(t.due_at || t.due_date).getTime() < now);
+    } else if (stLower === 'pending' || stLower === 'open') {
+      list = list.filter((t) => ['pending', 'open'].includes(String(t.status || '').toLowerCase()));
+    } else if (stLower === 'completed' || stLower === 'done') {
+      list = list.filter((t) => ['completed', 'done'].includes(String(t.status || '').toLowerCase()));
+    } else {
+      list = list.filter((t) => String(t.status || '').toLowerCase() === stLower);
+    }
+  }
   if (priority && priority !== 'All') list = list.filter((t) => (t.priority || '').toLowerCase() === priority.toLowerCase());
   if (lead_id) list = list.filter((t) => t.lead_id === lead_id);
   if (branch && branch !== 'All') {
@@ -217,7 +301,18 @@ router.post('/', async (req, res) => {
         }
 
         if (!error && data) {
-          return res.status(201).json({ success: true, message: 'Task created successfully', data });
+          const [enriched] = await enrichTasks([data]);
+          return res.status(201).json({
+            success: true,
+            message: 'Task created successfully',
+            data: {
+              ...enriched,
+              related_to_title: enriched.related_to_title || newTask.related_to_title || null,
+              assigned_user_name: (enriched.assigned_user_name && enriched.assigned_user_name !== 'Unassigned')
+                ? enriched.assigned_user_name
+                : (newTask.assigned_user_name || 'Unassigned'),
+            },
+          });
         }
         console.error('[Supabase Task Insert Error]:', error && error.code, error && error.message);
         if (!isMockFallbackEnabled()) {
