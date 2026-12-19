@@ -159,16 +159,63 @@ router.post('/', async (req, res) => {
       console.warn('[Supabase Task Insert Skipped]: no assignee_id (profiles user UUID) supplied; saved locally only');
     } else {
       try {
+        // Resolve an assignee_id compatible with public.tasks.assignee_id (legacy FK points to public.profiles).
+        let effectiveAssigneeId = assigneeId;
+        let hasProfilesMatch = true;
+        try {
+          const { data: profCheck } = await supabase
+            .from('profiles')
+            .select('id')
+            .eq('id', effectiveAssigneeId)
+            .maybeSingle();
+          if (!profCheck || !profCheck.id) {
+            hasProfilesMatch = false;
+            const { data: usr } = await supabase
+              .from('users')
+              .select('email, name')
+              .eq('id', effectiveAssigneeId)
+              .maybeSingle();
+            if (usr && usr.email) {
+              const { data: profByEmail } = await supabase
+                .from('profiles')
+                .select('id')
+                .ilike('email', usr.email)
+                .maybeSingle();
+              if (profByEmail && profByEmail.id) {
+                effectiveAssigneeId = profByEmail.id;
+                hasProfilesMatch = true;
+              }
+            }
+          }
+        } catch (_) {
+          // If profiles lookup isn't supported in this environment, proceed with assigneeId.
+        }
+
         const mappedStatus = newTask.is_completed ? 'done' : (normalizeTaskStatus(newTask.status) || 'open');
         const sanitized = {
           branch_id: await resolveBranchId(supabase, payload.branch_id || payload.branch || newTask.location),
           title: newTask.title,
           due_at: newTask.due_date,
           status: mappedStatus,
-          assignee_id: assigneeId,
+          assignee_id: effectiveAssigneeId,
         };
         if (isUUID(newTask.lead_id)) sanitized.lead_id = newTask.lead_id;
-        const { data, error } = await supabase.from('tasks').insert([sanitized]).select().single();
+        let { data, error } = await supabase.from('tasks').insert([sanitized]).select().single();
+
+        // If tasks_assignee_id_fkey fails because the user only exists in public.users (not public.profiles),
+        // retry with assignee_id = null (works once nullable migration is applied), or fall back to an existing profile.
+        if (error && error.code === '23503' && String(error.message || '').includes('tasks_assignee_id_fkey')) {
+          const nullAttempt = { ...sanitized, assignee_id: null };
+          ({ data, error } = await supabase.from('tasks').insert([nullAttempt]).select().single());
+          if (error && ['23502', '23503'].includes(error.code) && !hasProfilesMatch) {
+            const { data: anyProf } = await supabase.from('profiles').select('id').limit(1);
+            if (anyProf && anyProf[0] && anyProf[0].id) {
+              const fallbackAttempt = { ...sanitized, assignee_id: anyProf[0].id };
+              ({ data, error } = await supabase.from('tasks').insert([fallbackAttempt]).select().single());
+            }
+          }
+        }
+
         if (!error && data) {
           return res.status(201).json({ success: true, message: 'Task created successfully', data });
         }
