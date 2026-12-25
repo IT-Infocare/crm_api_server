@@ -513,3 +513,20 @@ test('multi-branch branch_sales: preserves single selected branch on write and c
   assert.ok(legacyCard);
   assert.ok(!legacyCard.branch.includes(','), `Expected single branch, got: ${legacyCard.branch}`);
 });
+
+test('POST /api/leads blocks duplicate submissions with 409 Conflict', async () => {
+  const admin = await login('admin', 'pw-admin-123');
+  const body = {
+    company_name: 'Unique Dup Check LLC',
+    contact_name: 'Mr Unique',
+    requirement: '50 CCTV cameras',
+    phone: '+971509998888',
+    branch: 'Dubai',
+  };
+  const first = await call('POST', '/leads', { token: admin, body });
+  assert.strictEqual(first.status, 201);
+
+  const second = await call('POST', '/leads', { token: admin, body });
+  assert.strictEqual(second.status, 409);
+  assert.strictEqual(second.json.success, false);
+});

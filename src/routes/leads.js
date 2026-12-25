@@ -326,17 +326,105 @@ async function resolveActorName(userId) {
   return '';
 }
 
+const inFlightLeadCreates = new Set();
+const recentLeadCreates = new Map();
+const RECENT_LEAD_TTL_MS = 15 * 1000;
+
+function leadDedupKey(payload) {
+  const norm = (v) => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  return [
+    norm(payload.company_name),
+    norm(payload.contact_name || payload.name),
+    norm(payload.requirement),
+  ].join('|');
+}
+
+function pruneRecentLeads() {
+  const now = Date.now();
+  for (const [k, ts] of recentLeadCreates.entries()) {
+    if (now - ts > RECENT_LEAD_TTL_MS) recentLeadCreates.delete(k);
+  }
+}
+
+async function findExistingDuplicateLead(payload) {
+  const company = String(payload.company_name || '').trim();
+  const contact = String(payload.contact_name || payload.name || '').trim();
+  const reqText = String(payload.requirement || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!company && !contact) return null;
+
+  const isReqMatch = (existing) => {
+    const exReq = String(existing.requirement || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    return exReq === reqText;
+  };
+  const isRecent = (existing) => {
+    if (!existing.created_at) return false;
+    const t = new Date(existing.created_at).getTime();
+    return !isNaN(t) && Date.now() - t < 2 * 60 * 1000;
+  };
+  const isOpen = (existing) => {
+    const st = String(existing.stage || '').toLowerCase();
+    const status = String(existing.status || '').toLowerCase();
+    return !['lost', 'closed_lost', 'won'].includes(st) && !['disqualified', 'converted'].includes(status);
+  };
+
+  if (supabase) {
+    try {
+      let query = supabase
+        .from('leads')
+        .select('id, company_name, contact_name, requirement, stage, status, created_at')
+        .limit(10);
+      if (company) query = query.ilike('company_name', company);
+      if (contact) query = query.ilike('contact_name', contact);
+      const { data, error } = await query;
+      if (!error && Array.isArray(data)) {
+        return data.find((r) => isReqMatch(r) && (isOpen(r) || isRecent(r))) || null;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  return (store.leads || []).find((r) => {
+    const cMatch = !company || String(r.company_name || '').trim().toLowerCase() === company.toLowerCase();
+    const pMatch = !contact || String(r.contact_name || '').trim().toLowerCase() === contact.toLowerCase();
+    return cMatch && pMatch && isReqMatch(r) && (isOpen(r) || isRecent(r));
+  }) || null;
+}
+
 // POST /api/leads - Create new lead
 router.post('/', async (req, res) => {
   const payload = { ...(req.body || {}) };
   const schedule = validateLeadSchedule(payload);
   if (schedule.error) return res.status(400).json({ success: false, message: schedule.error });
 
-  // Step 1: Always save / resolve the customer first, then link its ID to customer_id & company_id.
-  let customerId = isUUID(payload.customer_id) ? payload.customer_id : null;
-  if (!customerId && (payload.create_customer !== false || payload.company_name || payload.contact_name || payload.phone || payload.email)) {
-    customerId = await findOrCreateCustomerForLead(payload);
+  pruneRecentLeads();
+  const dedupKey = leadDedupKey(payload);
+  const hasIdentity = Boolean(String(payload.company_name || '').trim() || String(payload.contact_name || payload.name || '').trim());
+  if (hasIdentity && (inFlightLeadCreates.has(dedupKey) || recentLeadCreates.has(dedupKey))) {
+    return res.status(409).json({
+      success: false,
+      message: 'This lead is already being saved or was just created. Please do not submit again.',
+    });
   }
+
+  if (hasIdentity) {
+    const dup = await findExistingDuplicateLead(payload);
+    if (dup) {
+      const label = [dup.company_name, dup.contact_name].filter(Boolean).join(' - ');
+      return res.status(409).json({
+        success: false,
+        message: `Duplicate lead: "${label}" already exists.`,
+      });
+    }
+    inFlightLeadCreates.add(dedupKey);
+  }
+
+  let succeeded = false;
+  try {
+    // Step 1: Always save / resolve the customer first, then link its ID to customer_id & company_id.
+    let customerId = isUUID(payload.customer_id) ? payload.customer_id : null;
+    if (!customerId && (payload.create_customer !== false || payload.company_name || payload.contact_name || payload.phone || payload.email)) {
+      customerId = await findOrCreateCustomerForLead(payload);
+    }
 
   delete payload.create_customer;
   const leadId = isUUID(payload.id) ? payload.id : randomUUID();
@@ -507,6 +595,7 @@ router.post('/', async (req, res) => {
 
     if (!error && data) {
       console.log('[Supabase Lead Inserted Successfully]:', data.id);
+      succeeded = true;
       return res.status(201).json({ success: true, message: 'Lead & Customer created successfully in Supabase', data });
     }
 
@@ -522,8 +611,15 @@ router.post('/', async (req, res) => {
     }
   }
 
-  store.leads.unshift(newLead);
-  return res.status(201).json({ success: true, message: 'Lead & Customer created successfully', data: newLead });
+    store.leads.unshift(newLead);
+    succeeded = true;
+    return res.status(201).json({ success: true, message: 'Lead & Customer created successfully', data: newLead });
+  } finally {
+    if (hasIdentity) {
+      inFlightLeadCreates.delete(dedupKey);
+      if (succeeded) recentLeadCreates.set(dedupKey, Date.now());
+    }
+  }
 });
 
 // PUT /api/leads/:id - Update lead details
